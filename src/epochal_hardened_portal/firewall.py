@@ -69,6 +69,14 @@ FORBIDDEN_TOOL_KEYS: tuple[str, ...] = (
     "vertex_rag_store",
 )
 
+_FORBIDDEN_TOP_LEVEL_KEYS_LOWER: frozenset[str] = frozenset(
+    k.lower() for k in FORBIDDEN_TOP_LEVEL_KEYS
+)
+_FORBIDDEN_TEMPORAL_OVERRIDE_KEYS_LOWER: frozenset[str] = frozenset(
+    k.lower() for k in FORBIDDEN_TEMPORAL_OVERRIDE_KEYS
+)
+_FORBIDDEN_TOOL_KEYS_LOWER: frozenset[str] = frozenset(k.lower() for k in FORBIDDEN_TOOL_KEYS)
+
 _DANGEROUS_BETA_SUBSTRINGS: tuple[str, ...] = (
     "web-search",
     "web_search",
@@ -403,8 +411,10 @@ def _find_snapshot_as_of(obj: Mapping[str, Any]) -> str | None:
 def _blocked_tool_reason(tool: Any) -> str | None:
     if not isinstance(tool, Mapping):
         return "invalid_tool_entry"
-    for key in FORBIDDEN_TOOL_KEYS:
-        if key in tool:
+    for key in tool:
+        if key in FORBIDDEN_TOOL_KEYS or (
+            isinstance(key, str) and key.lower() in _FORBIDDEN_TOOL_KEYS_LOWER
+        ):
             return f"hosted_or_grounding({key})"
     kind = tool.get("type")
     if kind is None:
@@ -432,9 +442,11 @@ def _blocked_tool_choice_reason(choice: Any) -> str | None:
         return choice
     if not isinstance(choice, Mapping):
         return None
-    for key in FORBIDDEN_TOOL_KEYS:
-        if key in choice:
-            return key
+    for key in choice:
+        if key in FORBIDDEN_TOOL_KEYS or (
+            isinstance(key, str) and key.lower() in _FORBIDDEN_TOOL_KEYS_LOWER
+        ):
+            return str(key)
     kind = choice.get("type")
     if kind is None:
         return None
@@ -447,6 +459,19 @@ def _blocked_tool_choice_reason(choice: Any) -> str | None:
 
 def _reject_json_constant(constant: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {constant!r}")
+
+
+class _DuplicateJsonKeyError(ValueError):
+    """Raised when an input JSON object contains duplicate keys."""
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateJsonKeyError("duplicate JSON keys are forbidden")
+        obj[key] = value
+    return obj
 
 
 class RequestFirewall:
@@ -475,6 +500,20 @@ class RequestFirewall:
         else:
             path, query = path_and_query, ""
 
+        path_lower = path.lower()
+        if (
+            ".." in path
+            or "//" in path
+            or "%2e" in path_lower
+            or "%2f" in path_lower
+            or any(ch.isspace() for ch in path)
+        ):
+            raise FirewallViolation(
+                status=400,
+                rule="invalid_path",
+                detail="request path contains disallowed traversal or whitespace",
+            )
+
         is_portal_tool_path = path in self.config.portal_tool_paths
         gemini_info = _extract_gemini_path_model(path) if self.config.allow_gemini_paths else None
         is_standard_path = path in self.config.allowed_paths
@@ -486,9 +525,23 @@ class RequestFirewall:
                 detail="only model calls are forwarded",
             )
 
+        if query:
+            is_gemini_stream_sse = (
+                gemini_info is not None
+                and gemini_info[2] == "streamGenerateContent"
+                and query == "alt=sse"
+            )
+            if not is_gemini_stream_sse:
+                raise FirewallViolation(
+                    status=403,
+                    rule="disallowed_query_param",
+                    detail="arbitrary query parameters are forbidden in time-portal mode",
+                )
+
         raw_headers: list[tuple[str, str]] = (
             list(headers.items()) if isinstance(headers, Mapping) else list(headers)
         )
+        self._validate_headers_syntax_and_duplicates(raw_headers)
         self._check_host(raw_headers)
         self._check_auth(raw_headers)
 
@@ -504,7 +557,17 @@ class RequestFirewall:
 
         try:
             decoded_body = body.decode("utf-8")
-            parsed = json.loads(decoded_body, parse_constant=_reject_json_constant)
+            parsed = json.loads(
+                decoded_body,
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+        except _DuplicateJsonKeyError as exc:
+            raise FirewallViolation(
+                status=400,
+                rule="duplicate_json_key",
+                detail="duplicate JSON keys are forbidden",
+            ) from exc
         except (UnicodeDecodeError, ValueError) as exc:
             raise FirewallViolation(
                 status=400,
@@ -523,7 +586,6 @@ class RequestFirewall:
         rewritten_path = path
         guest_model: str | None = None
         upstream_model: str | None = None
-        body_mutated = False
 
         if gemini_info is not None:
             prefix, g_model, action = gemini_info
@@ -532,24 +594,15 @@ class RequestFirewall:
                 rewritten_path = f"{prefix}{upstream_model}:{action}"
         elif is_portal_tool_path:
             if "model" in obj:
-                guest_model, upstream_model, mutated = self._resolve_body_model(obj)
-                body_mutated = body_mutated or mutated
+                guest_model, upstream_model, _ = self._resolve_body_model(obj)
         else:
-            guest_model, upstream_model, mutated = self._resolve_body_model(obj)
-            body_mutated = body_mutated or mutated
+            guest_model, upstream_model, _ = self._resolve_body_model(obj)
 
-        stripped_before = len(stripped)
         self._inspect_tools_and_fields(obj, stripped, is_top_level=True)
         self._inspect_temporal_tool_params(obj, raw_headers, is_portal_tool_path, stripped)
-        if len(stripped) != stripped_before:
-            body_mutated = True
 
         out_path = f"{rewritten_path}?{query}" if query else rewritten_path
-        out_body = (
-            json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            if body_mutated
-            else body
-        )
+        out_body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
         return InspectedRequest(
             path=out_path,
@@ -559,6 +612,25 @@ class RequestFirewall:
             guest_model=guest_model,
             upstream_model=upstream_model,
         )
+
+    def _validate_headers_syntax_and_duplicates(self, headers: list[tuple[str, str]]) -> None:
+        seen_singletons: set[str] = set()
+        for name, value in headers:
+            if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
+                raise FirewallViolation(
+                    status=400,
+                    rule="invalid_header",
+                    detail="HTTP header contains illegal CR/LF characters",
+                )
+            lower = name.strip().lower()
+            if lower in ("host", "accept-datetime", "anthropic-version"):
+                if lower in seen_singletons:
+                    raise FirewallViolation(
+                        status=400,
+                        rule="duplicate_header",
+                        detail=f"duplicate {name!r} header is forbidden",
+                    )
+                seen_singletons.add(lower)
 
     def _check_host(self, headers: list[tuple[str, str]]) -> None:
         if not self.config.allowed_hosts:
@@ -595,8 +667,10 @@ class RequestFirewall:
         self, headers: list[tuple[str, str]], stripped: list[str]
     ) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
+        anthropic_betas: list[str] = []
+        openai_betas: list[str] = []
         for name, value in headers:
-            lower = name.lower()
+            lower = name.strip().lower()
             if lower in ALWAYS_FORWARDED_HEADERS:
                 out.append((lower, value))
             elif lower == "accept-encoding":
@@ -628,7 +702,7 @@ class RequestFirewall:
                     stripped,
                 )
                 if kept is not None:
-                    out.append(("anthropic-beta", kept))
+                    anthropic_betas.extend(kept.split(","))
             elif lower == "openai-beta":
                 kept = self._filter_beta_list(
                     "openai-beta",
@@ -637,10 +711,14 @@ class RequestFirewall:
                     stripped,
                 )
                 if kept is not None:
-                    out.append(("openai-beta", kept))
+                    openai_betas.extend(kept.split(","))
             elif lower == "accept-datetime":
                 out.append(("accept-datetime", value.strip()))
 
+        if anthropic_betas:
+            out.append(("anthropic-beta", ",".join(anthropic_betas)))
+        if openai_betas:
+            out.append(("openai-beta", ",".join(openai_betas)))
         out.append(("accept-encoding", "identity"))
         return out
 
@@ -714,9 +792,29 @@ class RequestFirewall:
         stripped: list[str],
         *,
         is_top_level: bool,
+        depth: int = 0,
     ) -> None:
-        for key in FORBIDDEN_TOP_LEVEL_KEYS:
-            if key in obj:
+        if depth > 8:
+            raise FirewallViolation(
+                status=400,
+                rule="max_nesting_exceeded",
+                detail="extra_body nesting depth exceeds maximum of 8",
+            )
+
+        if not is_top_level:
+            for key in list(obj.keys()):
+                if key.lower() == "model":
+                    if self.config.mode == FirewallMode.REJECT:
+                        raise FirewallViolation(
+                            status=403,
+                            rule="disallowed_field",
+                            detail="field 'model' is not allowed inside extra_body",
+                        )
+                    obj.pop(key, None)
+                    stripped.append(f"extra_body:{key}")
+
+        for key in list(obj.keys()):
+            if key in FORBIDDEN_TOP_LEVEL_KEYS or key.lower() in _FORBIDDEN_TOP_LEVEL_KEYS_LOWER:
                 if self.config.mode == FirewallMode.REJECT:
                     raise FirewallViolation(
                         status=403,
@@ -725,6 +823,51 @@ class RequestFirewall:
                     )
                 obj.pop(key, None)
                 stripped.append(f"field:{key}")
+
+        if "betas" in obj:
+            betas_val = obj["betas"]
+            if isinstance(betas_val, str):
+                raw_betas = betas_val
+                was_list = False
+            elif isinstance(betas_val, list) and all(isinstance(item, str) for item in betas_val):
+                raw_betas = ",".join(betas_val)
+                was_list = True
+            else:
+                raise FirewallViolation(
+                    status=400,
+                    rule="invalid_betas",
+                    detail="betas must be a string or list of strings",
+                )
+            combined_betas = [
+                *self.config.allowed_anthropic_betas,
+                *self.config.allowed_openai_betas,
+            ]
+            kept_betas = self._filter_beta_list("betas", raw_betas, combined_betas, stripped)
+            if kept_betas is not None:
+                obj["betas"] = kept_betas.split(",") if was_list else kept_betas
+            elif self.config.mode == FirewallMode.STRIP:
+                obj.pop("betas", None)
+
+        if "anthropic_version" in obj:
+            ver_val = obj["anthropic_version"]
+            if not isinstance(ver_val, str) or not ver_val.strip():
+                raise FirewallViolation(
+                    status=400,
+                    rule="invalid_anthropic_version",
+                    detail="anthropic_version must be a non-empty string",
+                )
+            trimmed_ver = ver_val.strip()
+            if trimmed_ver in self.config.allowed_anthropic_versions:
+                obj["anthropic_version"] = trimmed_ver
+            elif self.config.mode == FirewallMode.REJECT:
+                raise FirewallViolation(
+                    status=403,
+                    rule="disallowed_anthropic_version",
+                    detail=f"anthropic_version {trimmed_ver!r} is not allowlisted",
+                )
+            else:
+                obj.pop("anthropic_version", None)
+                stripped.append(f"field:anthropic_version={trimmed_ver}")
 
         if "tools" in obj:
             tools_val = obj["tools"]
@@ -761,20 +904,32 @@ class RequestFirewall:
                 obj.pop("tool_choice", None)
                 stripped.append(f"tool_choice:{reason}")
 
-        extra_body = obj.get("extra_body")
-        if isinstance(extra_body, dict):
-            self._inspect_tools_and_fields(extra_body, stripped, is_top_level=False)
+        if "extra_body" in obj:
+            extra_body = obj["extra_body"]
+            if not isinstance(extra_body, dict):
+                raise FirewallViolation(
+                    status=400,
+                    rule="invalid_extra_body",
+                    detail="extra_body must be a JSON object",
+                )
+            self._inspect_tools_and_fields(
+                extra_body, stripped, is_top_level=False, depth=depth + 1
+            )
 
-        if is_top_level and self.config.strict_field_allowlist:
+        if self.config.strict_field_allowlist:
             unknown = [k for k in list(obj.keys()) if k not in self.config.allowed_fields]
             for key in unknown:
-                if key in FORBIDDEN_TEMPORAL_OVERRIDE_KEYS:
+                if (
+                    key in FORBIDDEN_TEMPORAL_OVERRIDE_KEYS
+                    or key.lower() in _FORBIDDEN_TEMPORAL_OVERRIDE_KEYS_LOWER
+                ):
                     continue
                 if self.config.mode == FirewallMode.REJECT:
+                    scope = "top-level" if is_top_level else "extra_body"
                     raise FirewallViolation(
                         status=403,
                         rule="disallowed_field",
-                        detail=f"top-level field {key!r} is not allowlisted",
+                        detail=f"{scope} field {key!r} is not allowlisted",
                     )
                 obj.pop(key, None)
                 stripped.append(f"allowlist:{key}")
@@ -785,9 +940,14 @@ class RequestFirewall:
         raw_headers: list[tuple[str, str]],
         is_portal_tool_path: bool,
         stripped: list[str],
+        *,
+        depth: int = 0,
     ) -> None:
-        for key in FORBIDDEN_TEMPORAL_OVERRIDE_KEYS:
-            if key in obj:
+        for key in list(obj.keys()):
+            if (
+                key in FORBIDDEN_TEMPORAL_OVERRIDE_KEYS
+                or key.lower() in _FORBIDDEN_TEMPORAL_OVERRIDE_KEYS_LOWER
+            ):
                 if self.config.mode == FirewallMode.REJECT:
                     raise FirewallViolation(
                         status=403,
@@ -860,8 +1020,10 @@ class RequestFirewall:
                 stripped.append(f"param:contents.livecrawl={prev}")
 
         extra_body = obj.get("extra_body")
-        if isinstance(extra_body, dict):
-            self._inspect_temporal_tool_params(extra_body, raw_headers, False, stripped)
+        if isinstance(extra_body, dict) and depth < 8:
+            self._inspect_temporal_tool_params(
+                extra_body, raw_headers, False, stripped, depth=depth + 1
+            )
 
         accept_dt = next(
             (v.strip() for k, v in raw_headers if k.lower() == "accept-datetime" and v.strip()),

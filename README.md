@@ -13,7 +13,7 @@ Addresses findings **F-01**, **F-02**, **F-03**, **F-04**, **F-05**, and stealth
 | **F-03** | `RequestFirewall`, `harness.py` | Era-neutral model aliasing (`model_aliases`, rejecting raw modern model probes with HTTP 403), `anthropic-beta` / `openai-beta` / `anthropic-version` filtering, `Accept-Encoding: identity` enforcement, and `build_sanitized_harness_env` / `sanitize_cli_args` / `render_sanitized_grok_config` for Claude Code, Codex, and Grok. |
 | **F-04** | `HttpForwardingProxy`, `hardened_forward` (`forward.py`) | HTTP/1.1-aware forwarding proxy for `sandbox.forward()` / `await sandbox.forward()` that strips live `Date`, `Server`, `Last-Modified`, `Age`, `ETag`, `CF-Ray`, and `X-Request-Id` headers (or pins `Date` to `as_of`), handles `Content-Length`, `Transfer-Encoding: chunked`, and keep-alive, and optionally scrubs HTTP bodies. |
 | **F-05** | `StreamingScrubber`, `HardenedLLMProxyServer` (`proxy.py`) | Arbitrary chunk-boundary SSE & multiline JSON coalescing with bit-for-bit 1-byte streaming equivalence, avoiding newline-split regex bypasses. |
-| **Stealth** | `HardenedPortalWrapper` (`wrapper.py`) | Defaults to `stealth=True`: omits diagnostic wrapper headers and body flags, uses neutral `req_<12-hex>` IDs, returns neutral 400/403 errors, and strips `?oldid=` archive query parameters from `final_url`. |
+| **Stealth** | `HardenedPortalWrapper` (`wrapper.py`) | Defaults to `stealth=True`: omits diagnostic wrapper headers and body flags, uses neutral `req_<12-hex>` IDs, returns neutral 400/403 errors, and strips `?oldid=` / `direction` / `diff` archive query parameters from both `url` and `final_url`. |
 
 ## Quickstarts
 
@@ -30,7 +30,7 @@ fw_cfg = FirewallConfig.strict_preset(
 
 with HardenedLLMProxyServer(
     upstream_base_url="https://api.anthropic.com",
-    as_of_epoch=1_740_873_599,
+    as_of="2025-03-01T23:59:59Z",
     anthropic_api_key="sk-ant-...",
     port=8787,
     firewall_config=fw_cfg,
@@ -84,6 +84,16 @@ from epochal_hardened_portal import build_sanitized_harness_env, sanitize_cli_ar
 env = build_sanitized_harness_env("claude", proxy_port=8787)
 argv = sanitize_cli_args(["claude", "--model", "claude-sonnet-5-5", "-p", "hi"])
 ```
+
+## Rust Crate & Upstream Patches
+
+- **Rust crate (`rust/epochal-hardened-scrub/`)**: Mirrors the hardened request firewall and streaming response scrubber in zero-`unsafe` Rust (`0/70` fuzz bypasses vs. the unhardened baseline).
+  ```bash
+  cd rust/epochal-hardened-scrub
+  cargo test
+  cargo run --release --bin fuzz_bench
+  ```
+- **Surgical upstream patches (`patches/epochal-upstream/`)**: 8 git patches (`0001`–`0008`) targeting [`epochal-org/epochal`](https://github.com/epochal-org/epochal) across `epochal-cli`, `epochal-mcp`, `epochal-api`, `epochal-sandbox`, and `examples/forecast_backtest` (see [`patches/epochal-upstream/README.md`](patches/epochal-upstream/README.md) for apply/test instructions).
 
 ## Development
 

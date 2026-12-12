@@ -21,7 +21,7 @@ use std::fmt::Write as _;
 use std::mem;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
@@ -176,6 +176,11 @@ static ANTHROPIC_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
 static ISO_DATETIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b")
         .expect("valid iso datetime regex")
+});
+
+static NAIVE_ISO_DATETIME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
+        .expect("valid naive iso datetime regex")
 });
 
 static COMPACT_ISO_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -341,6 +346,10 @@ impl ScrubConfig {
         self.as_of_dt().to_rfc3339_opts(SecondsFormat::Secs, true)
     }
 
+    fn as_of_naive_iso(&self) -> String {
+        self.as_of_dt().format("%Y-%m-%dT%H:%M:%S").to_string()
+    }
+
     fn as_of_compact_iso(&self) -> String {
         self.as_of_dt().format("%Y%m%dT%H%M%SZ").to_string()
     }
@@ -436,6 +445,8 @@ enum StreamKind {
 /// Hardened streaming JSON / SSE temporal response scrubber.
 pub struct HardenedScrubber {
     config: ScrubConfig,
+    reverse_model_map: BTreeMap<String, String>,
+    reverse_model_re: Option<Regex>,
     kind: StreamKind,
     pending: Vec<u8>,
     stats: ScrubStats,
@@ -444,8 +455,12 @@ pub struct HardenedScrubber {
 impl HardenedScrubber {
     /// Creates a scrubber that auto-detects SSE vs JSON/plain body streams.
     pub fn new(config: ScrubConfig) -> Self {
+        let (reverse_model_map, reverse_model_re) =
+            compile_reverse_model_aliases(&config.model_aliases);
         Self {
             config,
+            reverse_model_map,
+            reverse_model_re,
             kind: StreamKind::Unknown,
             pending: Vec::new(),
             stats: ScrubStats::default(),
@@ -454,6 +469,8 @@ impl HardenedScrubber {
 
     /// Creates a scrubber hinted by the HTTP `Content-Type` header.
     pub fn for_content_type(config: ScrubConfig, content_type: Option<&str>) -> Self {
+        let (reverse_model_map, reverse_model_re) =
+            compile_reverse_model_aliases(&config.model_aliases);
         let kind = match content_type {
             Some(ct) if ct.to_ascii_lowercase().contains("text/event-stream") => StreamKind::Sse,
             Some(_) => StreamKind::Body,
@@ -461,6 +478,8 @@ impl HardenedScrubber {
         };
         Self {
             config,
+            reverse_model_map,
+            reverse_model_re,
             kind,
             pending: Vec::new(),
             stats: ScrubStats::default(),
@@ -808,6 +827,10 @@ impl HardenedScrubber {
                             self.config.as_of_compact_iso()
                         } else if DateTime::parse_from_rfc2822(parse_candidate).is_ok() {
                             self.config.as_of_dt().to_rfc2822()
+                        } else if parse_iso(parse_candidate).is_none()
+                            && parse_naive_iso(parse_candidate).is_some()
+                        {
+                            self.config.as_of_naive_iso()
                         } else {
                             self.config.as_of_rfc3339()
                         };
@@ -1175,6 +1198,16 @@ impl HardenedScrubber {
             self.stats.timestamps_clamped += clamped;
         }
 
+        // 7b. Clamp naive ISO-8601 datetimes (without timezone offset, treated as UTC) > as_of.
+        if NAIVE_ISO_DATETIME_RE.is_match(&s) {
+            let as_of_naive = self.config.as_of_naive_iso();
+            let (replaced, clamped) = self.replace_naive_iso_datetimes(&s, &as_of_naive);
+            if clamped > 0 {
+                s = replaced;
+                self.stats.timestamps_clamped += clamped;
+            }
+        }
+
         // 8. Clamp compact ISO-8601 timestamps (e.g. `20261129T014009Z`) strictly > as_of.
         if COMPACT_ISO_RE.is_match(&s) {
             let as_of_compact = self.config.as_of_compact_iso();
@@ -1211,10 +1244,13 @@ impl HardenedScrubber {
             self.stats.timestamps_clamped += clamped;
         }
 
-        // 10. Inside error/deprecation messages, also clamp bare ISO dates YYYY-MM-DD > as_of.
+        // 10. Inside error/deprecation messages or TEMPORAL_KEYS strings, also clamp bare ISO dates YYYY-MM-DD > as_of.
         let is_err_field =
             in_error_ctx || matches!(lower_key, "message" | "detail" | "error" | "deprecation");
-        if self.config.scrub_error_dates && is_err_field && ISO_DATE_IN_ERROR_RE.is_match(&s) {
+        let is_temporal_field = is_temporal_key(lower_key);
+        if (is_temporal_field || (self.config.scrub_error_dates && is_err_field))
+            && ISO_DATE_IN_ERROR_RE.is_match(&s)
+        {
             let as_of_date = self.config.as_of_date();
             let as_of_date_str = as_of_date.format("%Y-%m-%d").to_string();
             let mut clamped = 0usize;
@@ -1232,21 +1268,15 @@ impl HardenedScrubber {
             self.stats.timestamps_clamped += clamped;
         }
 
-        // 11. Reverse-map upstream real model names to guest aliases and mask snapshot dates.
-        if !self.config.model_aliases.is_empty() {
-            let mut pairs: Vec<(&str, &str)> = self
-                .config
-                .model_aliases
-                .iter()
-                .filter(|(alias, upstream)| !upstream.is_empty() && alias != upstream)
-                .map(|(alias, upstream)| (alias.as_str(), upstream.as_str()))
-                .collect();
-            pairs.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
-            for (alias, upstream) in pairs {
-                if s.contains(upstream) {
-                    s = s.replace(upstream, alias);
-                    self.stats.fingerprints_masked += 1;
-                }
+        // 11. Reverse-map upstream real model names (and snapshot-stripped base names) to guest
+        //     aliases, and mask snapshot dates.
+        if let Some(re) = &self.reverse_model_re
+            && re.is_match(&s)
+        {
+            let (replaced, masked) = replace_reverse_model_aliases(&s, re, &self.reverse_model_map);
+            if masked > 0 {
+                s = replaced;
+                self.stats.fingerprints_masked += masked;
             }
         }
         if is_err_field && MODEL_SNAPSHOT_RE.is_match(&s) {
@@ -1386,6 +1416,7 @@ impl HardenedScrubber {
             let normalized = normalize_fullwidth_and_zw(&s);
             let mut shadow_scrubbed = false;
             if ISO_DATETIME_RE.is_match(&normalized)
+                || NAIVE_ISO_DATETIME_RE.is_match(&normalized)
                 || COMPACT_ISO_RE.is_match(&normalized)
                 || BARE_TEN_DIGIT_EPOCH_RE.is_match(&normalized)
             {
@@ -1402,6 +1433,13 @@ impl HardenedScrubber {
                         c[0].to_owned()
                     })
                     .into_owned();
+                let as_of_naive = self.config.as_of_naive_iso();
+                let (naive_temp, naive_clamped) =
+                    self.replace_naive_iso_datetimes(&temp, &as_of_naive);
+                if naive_clamped > 0 {
+                    shadow_scrubbed = true;
+                    temp = naive_temp;
+                }
                 let as_of_compact = self.config.as_of_compact_iso();
                 temp = COMPACT_ISO_RE
                     .replace_all(&temp, |c: &Captures| {
@@ -1553,6 +1591,120 @@ impl HardenedScrubber {
 
         self.scrub_string_value_depth("", &out, in_error_ctx, 0)
     }
+
+    fn replace_naive_iso_datetimes(&self, input: &str, as_of_naive: &str) -> (String, usize) {
+        let mut out = String::with_capacity(input.len());
+        let mut last = 0usize;
+        let mut clamped = 0usize;
+        for m in NAIVE_ISO_DATETIME_RE.find_iter(input) {
+            let rest = &input[m.end()..];
+            if has_timezone_suffix(rest) {
+                continue;
+            }
+            if let Some(dt) = parse_naive_iso(m.as_str())
+                && self.is_after_cutoff(dt)
+            {
+                out.push_str(&input[last..m.start()]);
+                out.push_str(as_of_naive);
+                last = m.end();
+                clamped += 1;
+            }
+        }
+        if clamped == 0 {
+            return (input.to_owned(), 0);
+        }
+        out.push_str(&input[last..]);
+        (out, clamped)
+    }
+}
+
+fn has_timezone_suffix(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if matches!(bytes[0], b'Z' | b'z') {
+        return !bytes.get(1).is_some_and(u8::is_ascii_alphanumeric);
+    }
+    matches!(bytes[0], b'+' | b'-')
+        && bytes.get(1).is_some_and(u8::is_ascii_digit)
+        && bytes.get(2).is_some_and(u8::is_ascii_digit)
+}
+
+fn is_model_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+fn compile_reverse_model_aliases(
+    model_aliases: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Option<Regex>) {
+    if model_aliases.is_empty() {
+        return (BTreeMap::new(), None);
+    }
+    let mut reverse_map: BTreeMap<String, String> = BTreeMap::new();
+    for (alias, upstream) in model_aliases {
+        if alias.is_empty() || upstream.is_empty() || alias == upstream {
+            continue;
+        }
+        reverse_map
+            .entry(upstream.clone())
+            .or_insert_with(|| alias.clone());
+        let stripped = MODEL_SNAPSHOT_RE.replace_all(upstream, "");
+        if !stripped.is_empty() && stripped.as_ref() != upstream.as_str() {
+            reverse_map
+                .entry(stripped.into_owned())
+                .or_insert_with(|| alias.clone());
+        }
+    }
+    if reverse_map.is_empty() {
+        return (BTreeMap::new(), None);
+    }
+    let mut ordered: Vec<&str> = reverse_map.keys().map(String::as_str).collect();
+    ordered.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    let snap_suffix = r"(?:-20\d{2}-?(?:0[1-9]|1[0-2])-?(?:0[1-9]|[12]\d|3[01]))?";
+    let branches: Vec<String> = ordered
+        .into_iter()
+        .map(|name| format!("{}{}", regex::escape(name), snap_suffix))
+        .collect();
+    let pattern = format!("(?:{})", branches.join("|"));
+    let re = Regex::new(&pattern).ok();
+    (reverse_map, re)
+}
+
+fn replace_reverse_model_aliases(
+    input: &str,
+    re: &Regex,
+    reverse_map: &BTreeMap<String, String>,
+) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0usize;
+    let mut masked = 0usize;
+    let bytes = input.as_bytes();
+    for m in re.find_iter(input) {
+        let left_ok = m.start() == 0 || !is_model_ident_byte(bytes[m.start() - 1]);
+        let right_ok = m.end() == bytes.len() || !is_model_ident_byte(bytes[m.end()]);
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let tok = m.as_str();
+        let base = MODEL_SNAPSHOT_RE.replace_all(tok, "");
+        let alias = reverse_map
+            .get(tok)
+            .or_else(|| reverse_map.get(base.as_ref()));
+        if let Some(alias) = alias
+            && alias != tok
+        {
+            out.push_str(&input[last..m.start()]);
+            out.push_str(alias);
+            last = m.end();
+            masked += 1;
+        }
+    }
+    if masked == 0 {
+        return (input.to_owned(), 0);
+    }
+    out.push_str(&input[last..]);
+    (out, masked)
 }
 
 fn is_temporal_key(lower: &str) -> bool {
@@ -1629,10 +1781,26 @@ fn parse_compact_iso(s: &str) -> Option<DateTime<Utc>> {
     parse_iso(&rfc)
 }
 
+fn parse_naive_iso(s: &str) -> Option<DateTime<Utc>> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let mut normalized = s.to_owned();
+    if matches!(bytes[10], b' ' | b't') {
+        normalized.replace_range(10..=10, "T");
+    }
+    NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S"))
+        .ok()
+        .map(|ndt| ndt.and_utc())
+}
+
 fn parse_any_datetime(s: &str) -> Option<DateTime<Utc>> {
     parse_iso(s)
         .or_else(|| parse_compact_iso(s))
         .or_else(|| DateTime::parse_from_rfc2822(s).ok().map(|dt| dt.to_utc()))
+        .or_else(|| parse_naive_iso(s))
 }
 
 fn decode_ascii_unicode_escapes(s: &str) -> String {
@@ -2430,5 +2598,41 @@ mod tests {
                 .contains("assistant"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn scrubs_naive_iso_datetimes_temporal_key_bare_dates_and_base_model_aliases() {
+        let cfg = ScrubConfig::new(AS_OF, SECRET)
+            .with_model_alias("assistant", "claude-sonnet-5-5-20260929")
+            .with_model_alias("assistant-mini", "claude-sonnet-5-5-mini-20260929");
+        let mut s = HardenedScrubber::new(cfg);
+
+        // 1. Naive ISO-8601 datetimes (both T and space separator) in temporal fields and prose,
+        //    clamped to `%Y-%m-%dT%H:%M:%S` while preserving pre-cutoff naive & tz-aware datetimes.
+        // 2. Bare YYYY-MM-DD dates inside TEMPORAL_KEYS string values (`published_at`).
+        // 3. Snapshot-stripped base upstream names (`claude-sonnet-5-5`, `claude-sonnet-5-5-mini`)
+        //    reverse-mapped longest-first even when alias mapped to a dated snapshot.
+        let payload = br#"{"created_at":"2026-12-11T18:30:00","updated_at":"2024-06-01 09:00:00","published_at":"Published 2026-12-11; archived 2024-05-01","note":"Event at 2026-12-11 18:30:00, ok 2025-03-01T23:59:59, tz-ok 2025-03-02T01:00:00+05:00","error":{"message":"Models claude-sonnet-5-5-mini and claude-sonnet-5-5 (plus claude-sonnet-5-5-20261015) are throttled"}}"#;
+        let mut out = s.push(payload);
+        out.extend_from_slice(&s.finish());
+        let text = String::from_utf8(out).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(v["created_at"], "2025-03-01T23:59:59");
+        assert_eq!(v["updated_at"], "2024-06-01 09:00:00");
+        assert_eq!(
+            v["published_at"],
+            "Published 2025-03-01; archived 2024-05-01"
+        );
+        let note = v["note"].as_str().unwrap();
+        assert!(note.contains("Event at 2025-03-01T23:59:59"), "{note}");
+        assert!(note.contains("ok 2025-03-01T23:59:59"), "{note}");
+        assert!(note.contains("2025-03-02T01:00:00+05:00"), "{note}");
+        assert!(!note.contains("2026-12-11"), "{note}");
+
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("claude-sonnet-5-5"), "{msg}");
+        assert!(msg.contains("assistant-mini"), "{msg}");
+        assert!(msg.contains("assistant"), "{msg}");
     }
 }

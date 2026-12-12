@@ -47,8 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--upstream-key-env",
-        default="OPENAI_API_KEY",
-        help="Environment variable holding upstream API key",
+        default=None,
+        help="Environment variable holding upstream API key (overrides provider env vars when non-empty)",
     )
     parser.add_argument(
         "--model-alias",
@@ -132,14 +132,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode=FirewallMode(args.mode),
     )
 
-    upstream_key = os.environ.get(args.upstream_key_env, "")
+    explicit_key = os.environ.get(args.upstream_key_env, "") if args.upstream_key_env else ""
+    upstream_key = explicit_key or os.environ.get("OPENAI_API_KEY", "")
     server = HardenedLLMProxyServer(
         upstream_base_url=args.upstream_url,
         as_of_epoch=as_of_epoch,
         upstream_api_key=upstream_key,
-        anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY") or upstream_key,
-        openai_api_key=os.environ.get("OPENAI_API_KEY") or upstream_key,
-        gemini_api_key=os.environ.get("GEMINI_API_KEY") or upstream_key,
+        anthropic_api_key=explicit_key or os.environ.get("ANTHROPIC_API_KEY") or upstream_key,
+        openai_api_key=explicit_key or os.environ.get("OPENAI_API_KEY") or upstream_key,
+        gemini_api_key=explicit_key or os.environ.get("GEMINI_API_KEY") or upstream_key,
         host=args.host,
         port=args.port,
         firewall_config=fw_cfg,
@@ -147,14 +148,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         pin_date_header=bool(args.pin_date),
     )
 
+    server.bind()
     print(
-        f"epochal-hardened-proxy listening on http://{args.host}:{args.port} "
+        f"epochal-hardened-proxy listening on http://{args.host}:{server.server_port} "
         f"(as_of_epoch={as_of_epoch}, mode={args.mode}, stealth={not args.no_stealth})",
         file=sys.stderr,
+        flush=True,
     )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        pass
+    finally:
         server.stop()
     return 0
 
