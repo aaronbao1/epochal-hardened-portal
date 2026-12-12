@@ -1,0 +1,114 @@
+From 8b18e4141efb8b30e35538dbd92d0736d6c4f313 Mon Sep 17 00:00:00 2001
+From: Epochal Hardened Portal Contributors <contributors@epochal-hardened-portal.local>
+Date: Thu, 10 Dec 2026 23:42:24 -0800
+Subject: [PATCH 5/7] enforce-web-trait-as-of-guard: close F-09 fail-open live
+ Web fallback
+
+---
+ api/src/web.rs | 71 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 71 insertions(+)
+
+diff --git a/api/src/web.rs b/api/src/web.rs
+index 3d04bca..96bb1ee 100644
+--- a/api/src/web.rs
++++ b/api/src/web.rs
+@@ -83,6 +83,26 @@ impl SearchRequest {
+             extra: serde_json::Map::new(),
+         }
+     }
++
++    /// Validates that optional publication bounds do not exceed `as_of` (fail-closed guard
++    /// against `published_before=2099-12-31` and `published_after > as_of` bypasses).
++    pub fn validate_temporal_bounds(&self, as_of: DateTime<Utc>) -> Result<(), Error> {
++        if let Some(before) = self.published_before
++            && before > as_of
++        {
++            return Err(Error::InvalidArgument(format!(
++                "published_before ({before}) exceeds time-portal as_of ({as_of})"
++            )));
++        }
++        if let Some(after) = self.published_after
++            && after > as_of
++        {
++            return Err(Error::InvalidArgument(format!(
++                "published_after ({after}) exceeds time-portal as_of ({as_of})"
++            )));
++        }
++        Ok(())
++    }
+ }
+ 
+ /// Where the user a search is for is, from [`SearchRequest::location`].
+@@ -212,6 +232,17 @@ impl FetchRequest {
+             extra: serde_json::Map::new(),
+         }
+     }
++
++    /// Rejects live-cache `max_age` overrides when executing inside a time-portal session.
++    pub fn validate_time_portal(&self) -> Result<(), Error> {
++        if self.max_age.is_some() {
++            return Err(Error::InvalidArgument(
++                "FetchRequest::max_age is a live-web cache directive and is forbidden in time-portal mode"
++                    .to_owned(),
++            ));
++        }
++        Ok(())
++    }
+ }
+ 
+ /// The answer to a [`FetchRequest`]. A page that could not be read is still an answer, and is
+@@ -339,6 +370,17 @@ pub trait Web {
+     /// The instant answers are held to: `None` for the live web.
+     fn as_of(&self) -> Option<DateTime<Utc>>;
+ 
++    /// Fails closed if a generic `impl Web` caller expects historical time-portal isolation
++    /// but was accidentally handed a [`Live`] client (`as_of() == None`, closing F-09).
++    fn require_time_portal(&self) -> Result<DateTime<Utc>, Error> {
++        self.as_of().ok_or_else(|| {
++            Error::InvalidArgument(
++                "time-portal isolation requires an explicit as_of instant; refusing live Web fallback"
++                    .to_owned(),
++            )
++        })
++    }
++
+     /// Web search; see [`Live::search`] and [`TimePortal::search`].
+     fn search(
+         &self,
+@@ -370,4 +412,33 @@ mod tests {
+             serde_json::json!({"latitude": 52.52, "longitude": 13.405})
+         );
+     }
++
++    #[test]
++    fn search_request_rejects_post_cutoff_bounds_and_fetch_rejects_max_age() {
++        let as_of = DateTime::parse_from_rfc3339("2026-08-15T00:00:00Z")
++            .unwrap()
++            .to_utc();
++        let mut req = SearchRequest::new("macro payrolls");
++        req.published_before = Some(
++            DateTime::parse_from_rfc3339("2099-12-31T00:00:00Z")
++                .unwrap()
++                .to_utc(),
++        );
++        assert!(req.validate_temporal_bounds(as_of).is_err());
++
++        req.published_before = Some(as_of);
++        req.published_after = Some(
++            DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
++                .unwrap()
++                .to_utc(),
++        );
++        assert!(req.validate_temporal_bounds(as_of).is_err());
++
++        req.published_after = None;
++        assert!(req.validate_temporal_bounds(as_of).is_ok());
++
++        let mut fetch = FetchRequest::new("https://example.com");
++        fetch.max_age = Some(Duration::ZERO);
++        assert!(fetch.validate_time_portal().is_err());
++    }
+ }
+-- 
+2.50.1 (Apple Git-155)
+

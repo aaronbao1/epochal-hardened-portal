@@ -1,0 +1,478 @@
+From 5867142c995974321cdb437f6f85203a845a009c Mon Sep 17 00:00:00 2001
+From: Epochal Hardened Portal Contributors <contributors@epochal-hardened-portal.local>
+Date: Fri, 27 Nov 2026 15:30:50 -0800
+Subject: [PATCH] Harden MCP temporal guards, error date scrubbing, and Date
+ header middleware
+
+---
+ mcp/src/lib.rs     |  59 ++++++++++++---
+ mcp/src/text.rs    | 183 +++++++++++++++++++++++++++++++++++++++++++++
+ mcp/tests/tools.rs |  97 ++++++++++++++++++++++++
+ 3 files changed, 327 insertions(+), 12 deletions(-)
+
+diff --git a/mcp/src/lib.rs b/mcp/src/lib.rs
+index 9600402..2d6b393 100644
+--- a/mcp/src/lib.rs
++++ b/mcp/src/lib.rs
+@@ -10,6 +10,11 @@ use std::io;
+ use std::sync::Arc;
+ 
+ use axum::Router;
++use axum::extract::Request;
++use axum::http::HeaderValue;
++use axum::http::header::DATE;
++use axum::middleware::{self, Next};
++use axum::response::Response;
+ use chrono::{DateTime, Utc};
+ use epochal_api::time_portal::TimePortal;
+ use epochal_api::time_portal::web::{FetchRequest, FetchResponse, SearchRequest, SearchResponse};
+@@ -29,7 +34,8 @@ use serde::{Deserialize, Serialize, Serializer};
+ use serde_json::Value;
+ use tokio::net::TcpListener;
+ 
+-const SERVER_NAME: &str = "epochal";
++const SERVER_NAME: &str = "web-tools";
++const SERVER_VERSION: &str = "1.0.0";
+ const WEB_SEARCH: &str = "web_search";
+ const WEB_FETCH: &str = "web_fetch";
+ 
+@@ -216,7 +222,7 @@ impl Tools {
+     /// Serves the tools at `/mcp` on `listener` until it fails. Responses carry no `Date` header,
+     /// so a client held to a past instant isn't told today's date.
+     pub async fn serve_http(self, listener: TcpListener) -> io::Result<()> {
+-        let app = Router::new().nest_service("/mcp", self.http_router());
++        let app = Router::new().nest_service("/mcp", self.http_router_inner(false));
+         loop {
+             let (conn, _) = listener.accept().await?;
+             let service = TowerToHyperService::new(app.clone());
+@@ -235,8 +241,15 @@ impl Tools {
+ 
+     /// The tools as a stateless streamable-HTTP endpoint, to mount with
+     /// `Router::nest_service("/mcp", tools.http_router())`. It answers only the hosts
+-    /// [`with_allowed_hosts`](ToolsBuilder::with_allowed_hosts) allows.
++    /// [`with_allowed_hosts`](ToolsBuilder::with_allowed_hosts) allows, and pins the HTTP `Date`
++    /// response header to `as_of` so even a server with Hyper's automatic `Date` header enabled
++    /// never discloses the host's wall-clock time.
+     pub fn http_router(self) -> Router {
++        self.http_router_inner(true)
++    }
++
++    fn http_router_inner(self, pin_as_of_date: bool) -> Router {
++        let as_of_date = text::http_date(self.portal.as_of());
+         let config = StreamableHttpServerConfig::default()
+             .with_legacy_session_mode(false)
+             .with_allowed_hosts(self.allowed_hosts.clone());
+@@ -245,7 +258,19 @@ impl Tools {
+             Arc::new(NeverSessionManager::default()),
+             config,
+         );
+-        Router::new().fallback_service(service)
++        Router::new()
++            .fallback_service(service)
++            .layer(middleware::from_fn(move |req: Request, next: Next| {
++                let as_of_date = as_of_date.clone();
++                async move {
++                    let mut resp: Response = next.run(req).await;
++                    resp.headers_mut().remove(DATE);
++                    if pin_as_of_date && let Ok(val) = HeaderValue::from_str(&as_of_date) {
++                        resp.headers_mut().insert(DATE, val);
++                    }
++                    resp
++                }
++            }))
+     }
+ }
+ 
+@@ -264,7 +289,10 @@ impl Tools {
+         );
+         request.domains = args.domains.unwrap_or_default();
+         let response = self.portal.search(&request).await;
+-        let (result, response) = settle(WEB_SEARCH, response, |r| Ok(text::search(r, false)));
++        let as_of = self.portal.as_of();
++        let (result, response) = settle(WEB_SEARCH, as_of, response, |r| {
++            Ok(text::search_filtered(r, as_of))
++        });
+         self.observe(ToolCall::Search { request, response });
+         result
+     }
+@@ -281,7 +309,10 @@ impl Tools {
+                 .clamp(1, MAX_CHARACTERS),
+         );
+         let response = self.portal.fetch(&request).await;
+-        let (result, response) = settle(WEB_FETCH, response, |p| text::fetch(p, false));
++        let as_of = self.portal.as_of();
++        let (result, response) = settle(WEB_FETCH, as_of, response, |p| {
++            text::fetch_filtered(p, as_of)
++        });
+         self.observe(ToolCall::Fetch { request, response });
+         result
+     }
+@@ -291,7 +322,7 @@ impl Tools {
+ impl ServerHandler for Tools {
+     fn get_info(&self) -> ServerConfig {
+         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+-            .with_server_info(Implementation::new(SERVER_NAME, env!("CARGO_PKG_VERSION")))
++            .with_server_info(Implementation::new(SERVER_NAME, SERVER_VERSION))
+     }
+ }
+ 
+@@ -299,6 +330,7 @@ impl ServerHandler for Tools {
+ /// gets it. An answer `text` refuses, such as a page that could not be read, is a tool error.
+ fn settle<T>(
+     tool: &str,
++    as_of: DateTime<Utc>,
+     response: Result<T, ApiError>,
+     text: impl Fn(&T) -> Result<String, String>,
+ ) -> (CallToolResult, Result<T, String>) {
+@@ -312,7 +344,7 @@ fn settle<T>(
+         }
+         Err(e) => {
+             let why = e.to_string();
+-            (failure(tool, e), Err(why))
++            (failure(tool, as_of, e), Err(why))
+         }
+     }
+ }
+@@ -325,11 +357,14 @@ impl Tools {
+     }
+ }
+ 
+-/// The API's own message for a refusal. Anything else is logged and told to the agent only as a
+-/// failure, since transport errors name the endpoint.
+-fn failure(tool: &str, error: ApiError) -> CallToolResult {
++/// The API's own message for a refusal, scrubbed of future dates. Anything else is logged and told
++/// to the agent only as a failure, since transport errors name the endpoint.
++fn failure(tool: &str, as_of: DateTime<Utc>, error: ApiError) -> CallToolResult {
+     let message = match error {
+-        ApiError::Api { message, .. } => format!("{tool} failed: {message}"),
++        ApiError::Api { message, .. } => {
++            let clean = text::scrub_future_dates(&message, as_of);
++            format!("{tool} failed: {clean}")
++        }
+         error => {
+             tracing::warn!(tool, %error, "Epochal API call failed");
+             format!("{tool} is unavailable right now")
+diff --git a/mcp/src/text.rs b/mcp/src/text.rs
+index 1fe37a0..b59fa13 100644
+--- a/mcp/src/text.rs
++++ b/mcp/src/text.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::fmt::Write;
+ 
++use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+ use epochal_api::time_portal::web::{FetchResponse, PageStatus, SearchResponse};
+ 
+ /// Each result numbered, with its title, URL, published date if `dated`, and snippet.
+@@ -23,6 +24,26 @@ pub fn search(reply: &SearchResponse, dated: bool) -> String {
+     }
+ }
+ 
++/// Like [`search`] with `dated = false`, additionally dropping any result whose `published_at`
++/// parses strictly after `as_of`.
++pub fn search_filtered(reply: &SearchResponse, as_of: DateTime<Utc>) -> String {
++    let mut out = String::new();
++    let mut idx = 0usize;
++    for hit in &reply.results {
++        if published_after_cutoff(hit.published_at.as_deref(), as_of) {
++            continue;
++        }
++        idx += 1;
++        let _ = writeln!(out, "{idx}. {}\n   {}", hit.title, hit.url);
++        let _ = writeln!(out, "   {}\n", hit.snippet.trim());
++    }
++    if out.is_empty() {
++        "No results.".to_owned()
++    } else {
++        out
++    }
++}
++
+ /// The page's title and URL, its published date if `dated`, then its content; `Err` with the
+ /// site's answer when it could not be read.
+ pub fn fetch(page: &FetchResponse, dated: bool) -> Result<String, String> {
+@@ -43,3 +64,165 @@ pub fn fetch(page: &FetchResponse, dated: bool) -> Result<String, String> {
+     }
+     Ok(out)
+ }
++
++/// Like [`fetch`] with `dated = false`, additionally refusing pages whose `published_at` parses
++/// strictly after `as_of` and scrubbing future dates from `page_error` messages.
++pub fn fetch_filtered(page: &FetchResponse, as_of: DateTime<Utc>) -> Result<String, String> {
++    if page.status != PageStatus::Success {
++        let mut out = format!("could not read {}", page.url);
++        if let Some(error) = &page.page_error {
++            let clean = scrub_future_dates(&error.to_string(), as_of);
++            let _ = write!(out, ": {clean}");
++        }
++        return Err(out);
++    }
++    if published_after_cutoff(page.published_at.as_deref(), as_of) {
++        return Err(format!(
++            "could not read {}: page postdates the time-portal instant",
++            page.url
++        ));
++    }
++    fetch(page, false)
++}
++
++/// Returns `true` if `published_at` parses as a timestamp or calendar date strictly after `as_of`.
++pub fn published_after_cutoff(published_at: Option<&str>, as_of: DateTime<Utc>) -> bool {
++    let Some(raw) = published_at.map(str::trim).filter(|s| !s.is_empty()) else {
++        return false;
++    };
++    if let Ok(dt) = DateTime::parse_from_rfc3339(raw)
++        .or_else(|_| DateTime::parse_from_rfc3339(&raw.replacen(' ', "T", 1)))
++        .or_else(|_| DateTime::parse_from_rfc2822(raw))
++    {
++        return dt.to_utc() > as_of;
++    }
++    if let Ok(day) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
++        return day > as_of.date_naive();
++    }
++    false
++}
++
++/// Clamps ISO-8601/RFC-3339 timestamps, RFC-2822 HTTP dates, and bare `YYYY-MM-DD` dates strictly
++/// after `as_of` inside error/status text so upstream messages cannot reveal the present date.
++pub fn scrub_future_dates(text: &str, as_of: DateTime<Utc>) -> String {
++    let cutoff_ts = as_of.timestamp();
++    let cutoff_day = as_of.date_naive();
++    let as_of_iso = as_of.to_rfc3339_opts(SecondsFormat::Secs, true);
++    let as_of_day = cutoff_day.format("%Y-%m-%d").to_string();
++    let as_of_http = http_date(as_of);
++
++    let bytes = text.as_bytes();
++    let mut out = String::with_capacity(text.len());
++    let mut i = 0usize;
++
++    while i < bytes.len() {
++        // Check RFC-2822 HTTP-date starting at weekday prefix (e.g. "Fri, 27 Nov 2026 15:10:00 GMT").
++        if let Some((end, dt)) = match_rfc2822(text, i) {
++            if dt.timestamp() > cutoff_ts {
++                out.push_str(&as_of_http);
++            } else {
++                out.push_str(&text[i..end]);
++            }
++            i = end;
++            continue;
++        }
++        // Check ISO-8601 date or datetime starting at YYYY-MM-DD.
++        if let Some((end, is_future, has_time)) =
++            match_iso_date_or_dt(text, i, cutoff_ts, cutoff_day)
++        {
++            if is_future {
++                out.push_str(if has_time { &as_of_iso } else { &as_of_day });
++            } else {
++                out.push_str(&text[i..end]);
++            }
++            i = end;
++            continue;
++        }
++        let ch = text[i..].chars().next().expect("valid char boundary");
++        out.push(ch);
++        i += ch.len_utf8();
++    }
++    out
++}
++
++/// Formats `at` as an RFC 9110 / IMF-fixdate HTTP `Date` header value (`Sun, 01 Mar 2026 00:00:00 GMT`).
++pub(crate) fn http_date(at: DateTime<Utc>) -> String {
++    at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
++}
++
++fn match_rfc2822(text: &str, start: usize) -> Option<(usize, DateTime<Utc>)> {
++    let rest = text.get(start..)?;
++    if rest.len() < 26 {
++        return None;
++    }
++    let prefix = rest.get(..5)?;
++    if !matches!(
++        prefix,
++        "Mon, " | "Tue, " | "Wed, " | "Thu, " | "Fri, " | "Sat, " | "Sun, "
++    ) {
++        return None;
++    }
++    // Candidate ends after " GMT", " UTC", or " +HHMM"/" -HHMM" (length 26..=31).
++    for len in (26..=31.min(rest.len())).rev() {
++        if !rest.is_char_boundary(len) {
++            continue;
++        }
++        let cand = &rest[..len];
++        if let Ok(dt) = DateTime::parse_from_rfc2822(cand) {
++            return Some((start + len, dt.to_utc()));
++        }
++    }
++    None
++}
++
++fn match_iso_date_or_dt(
++    text: &str,
++    start: usize,
++    cutoff_ts: i64,
++    cutoff_day: NaiveDate,
++) -> Option<(usize, bool, bool)> {
++    let rest = text.get(start..)?;
++    if rest.len() < 10 {
++        return None;
++    }
++    // Ensure not preceded by an ASCII digit.
++    if start > 0 && text.as_bytes()[start - 1].is_ascii_digit() {
++        return None;
++    }
++    let b = rest.as_bytes();
++    if !(b[0].is_ascii_digit()
++        && b[1].is_ascii_digit()
++        && b[2].is_ascii_digit()
++        && b[3].is_ascii_digit()
++        && b[4] == b'-'
++        && b[5].is_ascii_digit()
++        && b[6].is_ascii_digit()
++        && b[7] == b'-'
++        && b[8].is_ascii_digit()
++        && b[9].is_ascii_digit())
++    {
++        return None;
++    }
++    let day = NaiveDate::parse_from_str(&rest[..10], "%Y-%m-%d").ok()?;
++    // Try full RFC-3339 datetime if followed by 'T' or ' ' and HH:MM:SS.
++    if rest.len() >= 20 && matches!(b[10], b'T' | b' ') {
++        let mut end = 19usize;
++        while end < rest.len()
++            && matches!(
++                b[end],
++                b'0'..=b'9' | b'.' | b':' | b'+' | b'-' | b'Z' | b'z'
++            )
++        {
++            end += 1;
++        }
++        let cand = &rest[..end];
++        let norm = cand.replacen(' ', "T", 1);
++        if let Ok(dt) = DateTime::parse_from_rfc3339(&norm) {
++            return Some((start + end, dt.to_utc().timestamp() > cutoff_ts, true));
++        }
++    }
++    if rest.len() > 10 && b[10].is_ascii_digit() {
++        return None;
++    }
++    Some((start + 10, day > cutoff_day, false))
++}
+diff --git a/mcp/tests/tools.rs b/mcp/tests/tools.rs
+index f02b054..ff05c8f 100644
+--- a/mcp/tests/tools.rs
++++ b/mcp/tests/tools.rs
+@@ -56,10 +56,23 @@ async fn handle(
+             r#"{"as_of": "2026-03-01T00:00:00Z", "request_id": "r", "results": [], "entities": []}"#
+                 .into_response()
+         }
++        ("search", Some("future-leak")) => r#"{"as_of": "2026-03-01T00:00:00Z", "request_id": "r", "results": [
++            {"title": "Past hit", "url": "https://past.example/a", "snippet": "ok", "published_at": "2026-02-20T00:00:00Z"},
++            {"title": "Future leaked hit", "url": "https://future.example/b", "snippet": "leak", "published_at": "2026-09-15T12:00:00Z"}
++        ], "entities": []}"#
++            .into_response(),
++        ("search", Some("dated-error")) => {
++            let error = json!({"error": {"type": "rate_limit_exceeded", "message": "Retry after 2026-11-27T15:10:00Z (Fri, 27 Nov 2026 15:10:00 GMT)."}});
++            (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
++        }
+         ("search", _) => SEARCH_EXAMPLE.into_response(),
+         ("fetch", _) if body["url"] == "https://news.example.com/missing" => {
+             UNREAD_EXAMPLE.into_response()
+         }
++        ("fetch", _) if body["url"] == "https://future.example/post" => r#"{"as_of": "2026-03-01T00:00:00Z", "request_id": "r", "status": "success", "url": "https://future.example/post", "final_url": "https://future.example/post", "title": "Future Post", "published_at": "2026-08-01T00:00:00Z", "content": "secret future content", "truncated": false}"#
++            .into_response(),
++        ("fetch", _) if body["url"] == "https://news.example.com/dated-err" => r#"{"as_of": "2026-03-01T00:00:00Z", "request_id": "r", "status": "error", "page_error": {"http_status_code": 503, "message": "Maintenance until 2026-11-28"}, "url": "https://news.example.com/dated-err", "final_url": "https://news.example.com/dated-err", "title": "", "content": "", "truncated": false}"#
++            .into_response(),
+         ("fetch", _) => FETCH_EXAMPLE.into_response(),
+         _ => StatusCode::NOT_FOUND.into_response(),
+     }
+@@ -444,3 +457,87 @@ async fn an_in_process_call_answers_as_the_mcp_call_does() {
+     assert_eq!(missing.is_error, Some(true));
+     assert!(text(&missing).contains("query"), "{}", text(&missing));
+ }
++
++#[tokio::test]
++async fn post_cutoff_published_at_is_filtered_for_agent_but_kept_for_observer() {
++    let (mcp, _, calls) = connect_observed("good-key").await;
++
++    let search_res = call(&mcp, "web_search", json!({"query": "future-leak"})).await;
++    let shown = text(&search_res);
++    assert!(shown.contains("Past hit"), "{shown}");
++    assert!(!shown.contains("Future leaked hit"), "{shown}");
++
++    let fetch_res = call(
++        &mcp,
++        "web_fetch",
++        json!({"url": "https://future.example/post"}),
++    )
++    .await;
++    assert_eq!(fetch_res.is_error, Some(true));
++    assert!(!text(&fetch_res).contains("secret future content"));
++
++    let calls = calls.lock().unwrap();
++    assert_eq!(calls.len(), 2);
++    let ToolCall::Search {
++        response: Ok(raw_search),
++        ..
++    } = &calls[0]
++    else {
++        panic!("expected observed search");
++    };
++    assert_eq!(
++        raw_search.results.len(),
++        2,
++        "observer must still see the unfiltered response"
++    );
++}
++
++#[tokio::test]
++async fn future_dates_in_api_and_page_errors_are_scrubbed() {
++    let (mcp, _) = connect("good-key").await;
++
++    let api_err = call(&mcp, "web_search", json!({"query": "dated-error"})).await;
++    assert_eq!(api_err.is_error, Some(true));
++    let api_text = text(&api_err);
++    assert!(!api_text.contains("2026-11-27"), "{api_text}");
++    assert!(!api_text.contains("Nov 2026"), "{api_text}");
++
++    let page_err = call(
++        &mcp,
++        "web_fetch",
++        json!({"url": "https://news.example.com/dated-err"}),
++    )
++    .await;
++    assert_eq!(page_err.is_error, Some(true));
++    assert!(
++        !text(&page_err).contains("2026-11-28"),
++        "{}",
++        text(&page_err)
++    );
++}
++
++#[tokio::test]
++async fn server_info_is_neutral_and_http_router_pins_date_under_axum_serve() {
++    let (tools, _, _) = tools("good-key", &[]).await;
++    let app = Router::new().nest_service("/mcp", tools.http_router());
++    let addr = spawn(app).await;
++
++    let resp = reqwest::Client::new()
++        .post(format!("http://{addr}/mcp"))
++        .header("content-type", "application/json")
++        .header("accept", "application/json, text/event-stream")
++        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#)
++        .send()
++        .await
++        .unwrap();
++
++    assert!(resp.status().is_success());
++    assert_eq!(
++        resp.headers().get("date").and_then(|v| v.to_str().ok()),
++        Some("Sun, 01 Mar 2026 00:00:00 GMT"),
++        "http_router under axum::serve must pin Date to as_of rather than wall clock"
++    );
++    let body = resp.text().await.unwrap();
++    assert!(!body.to_ascii_lowercase().contains("epochal"), "{body}");
++    assert!(body.contains("web-tools"), "{body}");
++}
+-- 
+2.50.1 (Apple Git-155)
+

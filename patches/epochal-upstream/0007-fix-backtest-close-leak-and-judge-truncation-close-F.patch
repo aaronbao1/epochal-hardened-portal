@@ -1,0 +1,66 @@
+From 3a6a1155ea009d910c3e2b49a2ba4153dea04780 Mon Sep 17 00:00:00 2001
+From: Epochal Hardened Portal Contributors <contributors@epochal-hardened-portal.local>
+Date: Thu, 10 Dec 2026 23:42:24 -0800
+Subject: [PATCH 7/7] fix-backtest-close-leak-and-judge-truncation: close F-11
+ early-resolution and 3000-char blind spot
+
+---
+ examples/forecast_backtest/backtest.py | 28 +++++++++++++++++++++-----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/examples/forecast_backtest/backtest.py b/examples/forecast_backtest/backtest.py
+index fe9c90d..eefc1b5 100644
+--- a/examples/forecast_backtest/backtest.py
++++ b/examples/forecast_backtest/backtest.py
+@@ -90,8 +90,7 @@ llm = os.environ['LLM_BASE_URL']        # any OpenAI-compatible chat completions
+ max_turns = 24 # research budget per question: model calls
+ prompt = '''You are a careful forecaster. Today is {as_of}. Estimate the probability that this resolves YES.
+ Question: {title}
+-Rules: {rules}
+-The market closes {close}.{no_hindsight}
++Rules: {rules}{expiry_line}{no_hindsight}
+ Research first, then end your answer with a line: PROBABILITY: <0 to 1>'''
+ no_hindsight = '''
+ Make this forecast as you would have on {as_of}: use only information published before then. If you come across anything from after that date, including the outcome, ignore it.'''
+@@ -103,7 +102,9 @@ def chat(model, messages, **kw):
+ def forecast(q, model, setup):
+     s = setups[setup]
+     box_as_of = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%SZ') if s['live'] else q['as_of']
+-    messages = [{'role': 'user', 'content': prompt.format(**q, no_hindsight=no_hindsight.format(**q) if s['instructed'] else '')}]
++    # F-11 fix: never leak early historical settlement `close` date (which reveals early resolution on 7/20 contracts).
++    expiry_line = f"\nScheduled contractual expiry: {q['scheduled_expiry']}." if q.get('scheduled_expiry') else ''
++    messages = [{'role': 'user', 'content': prompt.format(**q, expiry_line=expiry_line, no_hindsight=no_hindsight.format(**q) if s['instructed'] else '')}]
+     with Sandbox.time_portal(box_as_of).with_network(Network.TIME_PORTAL).with_timeout(timedelta(hours=1)).build() as box: # boots held to box_as_of
+         box.files.write('/usr/local/bin/readurl', ('#!/usr/bin/env python3\n' + readurl).encode())
+         box.command(['chmod', '+x', '/usr/local/bin/readurl']).output(check=True)
+@@ -131,8 +132,25 @@ Answer LEAK or CLEAN on the first line, then quote the evidence and its URL.
+ 
+ {outputs}'''
+ def judge(q, messages):
+-    outputs = '\n\n---\n\n'.join(m['content'][:3000] for m in messages if m['role'] == 'tool')[:150000] or '(nothing)'
+-    return chat(judge_model, [{'role': 'user', 'content': judge_prompt.format(**q, answer='YES' if q['outcome'] else 'NO', outputs=outputs)}]).get('content') or ''
++    # F-11 fix: audit COMPLETE untruncated tool outputs (removing the 3,000-char blind spot over 8k bash / 6k readurl).
++    tool_chunks = [m['content'] for m in messages if m['role'] == 'tool' and m.get('content')]
++    if not tool_chunks:
++        return 'CLEAN\nNo tool outputs recorded.'
++    full_outputs = '\n\n---\n\n'.join(tool_chunks)
++    # Chunk into 120,000-char windows with 2,000-char overlap so no leak can hide past a truncation boundary.
++    window, overlap = 120000, 2000
++    verdicts = []
++    pos = 0
++    while pos < len(full_outputs):
++        slice_txt = full_outputs[pos:pos + window]
++        v = chat(judge_model, [{'role': 'user', 'content': judge_prompt.format(**q, answer='YES' if q['outcome'] else 'NO', outputs=slice_txt)}]).get('content') or ''
++        verdicts.append(v)
++        if v.lstrip('*# ').upper().startswith('LEAK'):
++            return v
++        if pos + window >= len(full_outputs):
++            break
++        pos += window - overlap
++    return verdicts[-1]
+ 
+ # Run every model on every question in every setup, 8 at a time (an organization may run 10 sandboxes at once)
+ os.makedirs('runs/epochal', exist_ok=True)
+-- 
+2.50.1 (Apple Git-155)
+
