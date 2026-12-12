@@ -1,4 +1,4 @@
-From 4bfba422312a1db108943ca23bca88f7f40fba7a Mon Sep 17 00:00:00 2001
+From 12d4a054a2af2c220d1d4b48503d88eb7e6b86f5 Mon Sep 17 00:00:00 2001
 From: Epochal Hardened Portal Contributors
  <contributors@epochal-hardened-portal.local>
 Date: Fri, 11 Dec 2026 18:29:26 -0800
@@ -10,13 +10,13 @@ Subject: [PATCH] Add era-neutral model aliasing and HTTP-aware Python
  cli/src/session/mod.rs                        |   9 +-
  cli/src/session/proxy.rs                      |  74 +++++-
  cli/src/session/proxy_tests.rs                |  59 +++++
- cli/src/session/scrub.rs                      |  40 ++++
+ cli/src/session/scrub.rs                      | 134 +++++++++++
  python/sandbox/src/epochal/sandbox/_async.py  |  22 +-
  python/sandbox/src/epochal/sandbox/_sync.py   |  18 +-
  python/sandbox/src/epochal/sandbox/_tunnel.py | 213 +++++++++++++++++-
  python/sandbox/tests/test_sandbox.py          |  33 +++
  python/sandbox/tests/test_tunnel.py           |  34 +++
- 10 files changed, 512 insertions(+), 39 deletions(-)
+ 10 files changed, 606 insertions(+), 39 deletions(-)
 
 diff --git a/cli/src/session/harness.rs b/cli/src/session/harness.rs
 index ee9023d..d03ddc3 100644
@@ -349,7 +349,7 @@ index c86d355..984e3ee 100644
      Upstream::from_env(|name| {
          vars.iter()
 diff --git a/cli/src/session/scrub.rs b/cli/src/session/scrub.rs
-index d5dc9d3..8d06f95 100644
+index d5dc9d3..5038538 100644
 --- a/cli/src/session/scrub.rs
 +++ b/cli/src/session/scrub.rs
 @@ -5,6 +5,7 @@
@@ -360,37 +360,44 @@ index d5dc9d3..8d06f95 100644
  use std::fmt::Write as _;
  use std::hash::{BuildHasher, RandomState};
  use std::mem;
-@@ -238,6 +239,7 @@ enum StreamKind {
+@@ -238,6 +239,9 @@ enum StreamKind {
  pub struct Scrub {
      as_of_epoch: i64,
      pinned_model: Option<String>,
 +    model_aliases: BTreeMap<String, String>,
++    reverse_model_map: BTreeMap<String, String>,
++    reverse_model_re: Option<Regex>,
      key: SessionKey,
      max_pending: usize,
      kind: StreamKind,
-@@ -254,6 +256,7 @@ impl Scrub {
+@@ -254,6 +258,9 @@ impl Scrub {
          Scrub {
              as_of_epoch,
              pinned_model,
 +            model_aliases: BTreeMap::new(),
++            reverse_model_map: BTreeMap::new(),
++            reverse_model_re: None,
              key,
              max_pending: DEFAULT_MAX_PENDING,
              kind: StreamKind::Unknown,
-@@ -261,6 +264,13 @@ impl Scrub {
+@@ -261,6 +268,16 @@ impl Scrub {
          }
      }
  
 +    /// Configures bidirectional model aliases (`guest_alias -> upstream_real_model`) for reverse
 +    /// rewriting upstream model names back to guest aliases.
 +    pub fn with_model_aliases(mut self, aliases: BTreeMap<String, String>) -> Self {
++        let (reverse_model_map, reverse_model_re) = compile_reverse_model_aliases(&aliases);
 +        self.model_aliases = aliases;
++        self.reverse_model_map = reverse_model_map;
++        self.reverse_model_re = reverse_model_re;
 +        self
 +    }
 +
      #[cfg(test)]
      fn with_max_pending(mut self, max_pending: usize) -> Self {
          self.max_pending = max_pending.max(512);
-@@ -621,6 +631,22 @@ impl Scrub {
+@@ -621,6 +638,22 @@ impl Scrub {
      }
  
      fn mask_model(&self, model: &str) -> String {
@@ -413,27 +420,126 @@ index d5dc9d3..8d06f95 100644
          if let Some(pinned) = &self.pinned_model {
              return pinned.clone();
          }
-@@ -837,6 +863,20 @@ impl Scrub {
+@@ -837,6 +870,11 @@ impl Scrub {
                  })
                  .into_owned();
          }
-+        if !self.model_aliases.is_empty() {
-+            let mut pairs: Vec<(&str, &str)> = self
-+                .model_aliases
-+                .iter()
-+                .filter(|(alias, upstream)| !upstream.is_empty() && alias != upstream)
-+                .map(|(alias, upstream)| (alias.as_str(), upstream.as_str()))
-+                .collect();
-+            pairs.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
-+            for (alias, upstream) in pairs {
-+                if s.contains(upstream) {
-+                    s = s.replace(upstream, alias);
-+                }
-+            }
++        if let Some(re) = &self.reverse_model_re
++            && re.is_match(&s)
++        {
++            s = replace_reverse_model_aliases(&s, re, &self.reverse_model_map);
 +        }
          if err_field && MODEL_SNAPSHOT_RE.is_match(&s) {
              s = MODEL_SNAPSHOT_RE.replace_all(&s, "-pinned").into_owned();
          }
+@@ -1231,6 +1269,80 @@ fn find_sse_event_end(buf: &[u8]) -> Option<(usize, usize)> {
+     None
+ }
+ 
++fn is_model_ident_byte(b: u8) -> bool {
++    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
++}
++
++fn compile_reverse_model_aliases(
++    model_aliases: &BTreeMap<String, String>,
++) -> (BTreeMap<String, String>, Option<Regex>) {
++    if model_aliases.is_empty() {
++        return (BTreeMap::new(), None);
++    }
++    let mut reverse_map: BTreeMap<String, String> = BTreeMap::new();
++    for (alias, upstream) in model_aliases {
++        if alias.is_empty() || upstream.is_empty() || alias == upstream {
++            continue;
++        }
++        reverse_map
++            .entry(upstream.clone())
++            .or_insert_with(|| alias.clone());
++        let stripped = MODEL_SNAPSHOT_RE.replace_all(upstream, "");
++        if !stripped.is_empty() && stripped.as_ref() != upstream.as_str() {
++            reverse_map
++                .entry(stripped.into_owned())
++                .or_insert_with(|| alias.clone());
++        }
++    }
++    if reverse_map.is_empty() {
++        return (BTreeMap::new(), None);
++    }
++    let mut ordered: Vec<&str> = reverse_map.keys().map(String::as_str).collect();
++    ordered.sort_by_key(|name| std::cmp::Reverse(name.len()));
++    let snap_suffix = r"(?:-20\d{2}-?(?:0[1-9]|1[0-2])-?(?:0[1-9]|[12]\d|3[01]))?";
++    let branches: Vec<String> = ordered
++        .into_iter()
++        .map(|name| format!("{}{}", regex::escape(name), snap_suffix))
++        .collect();
++    let pattern = format!("(?:{})", branches.join("|"));
++    let re = Regex::new(&pattern).ok();
++    (reverse_map, re)
++}
++
++fn replace_reverse_model_aliases(
++    input: &str,
++    re: &Regex,
++    reverse_map: &BTreeMap<String, String>,
++) -> String {
++    let mut out = String::with_capacity(input.len());
++    let mut last = 0usize;
++    let bytes = input.as_bytes();
++    for m in re.find_iter(input) {
++        let left_ok = m.start() == 0 || !is_model_ident_byte(bytes[m.start() - 1]);
++        let right_ok = m.end() == bytes.len() || !is_model_ident_byte(bytes[m.end()]);
++        if !left_ok || !right_ok {
++            continue;
++        }
++        let tok = m.as_str();
++        let base = MODEL_SNAPSHOT_RE.replace_all(tok, "");
++        let alias = reverse_map
++            .get(tok)
++            .or_else(|| reverse_map.get(base.as_ref()));
++        if let Some(alias) = alias
++            && alias != tok
++        {
++            out.push_str(&input[last..m.start()]);
++            out.push_str(alias);
++            last = m.end();
++        }
++    }
++    if last == 0 {
++        return input.to_owned();
++    }
++    out.push_str(&input[last..]);
++    out
++}
++
+ fn utf8_safe_split(bytes: &[u8], target: usize) -> usize {
+     let mut idx = target.min(bytes.len());
+     while idx > 0 && (bytes[idx] & 0b1100_0000) == 0b1000_0000 {
+@@ -1371,4 +1483,26 @@ mod tests {
+         assert!(!emitted.is_empty());
+         assert!(s.pending.len() <= 1024);
+     }
++
++    #[test]
++    fn reverse_model_alias_replaces_snapshot_stripped_base_names_longest_first() {
++        let aliases = BTreeMap::from([
++            (
++                "assistant".to_owned(),
++                "claude-sonnet-5-5-20260929".to_owned(),
++            ),
++            (
++                "assistant-mini".to_owned(),
++                "claude-sonnet-5-5-mini-20260929".to_owned(),
++            ),
++        ]);
++        let mut s = Scrub::new(AS_OF).with_model_aliases(aliases);
++        let payload = br#"{"error":{"message":"Both claude-sonnet-5-5-mini and claude-sonnet-5-5 (plus claude-sonnet-5-5-20261015) are overloaded"}}"#;
++        let mut out = s.push(payload);
++        out.extend(s.finish());
++        let text = String::from_utf8(out).unwrap();
++        assert!(!text.contains("claude-sonnet-5-5"), "{text}");
++        assert!(text.contains("assistant-mini"), "{text}");
++        assert!(text.contains("assistant"), "{text}");
++    }
+ }
 diff --git a/python/sandbox/src/epochal/sandbox/_async.py b/python/sandbox/src/epochal/sandbox/_async.py
 index 61e42cb..ec90a60 100644
 --- a/python/sandbox/src/epochal/sandbox/_async.py

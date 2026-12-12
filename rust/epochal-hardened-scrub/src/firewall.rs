@@ -48,7 +48,7 @@ pub const DEFAULT_PORTAL_TOOL_PATHS: [&str; 5] = [
 
 /// Default top-level JSON request fields allowed when `strict_field_allowlist` is enabled
 /// and `allowed_fields` is empty.
-pub const DEFAULT_ALLOWED_FIELDS: [&str; 53] = [
+pub const DEFAULT_ALLOWED_FIELDS: [&str; 56] = [
     "model",
     "messages",
     "input",
@@ -85,6 +85,9 @@ pub const DEFAULT_ALLOWED_FIELDS: [&str; 53] = [
     "truncation",
     "previous_response_id",
     "include",
+    "extra_body",
+    "betas",
+    "anthropic_version",
     "service_tier",
     "modalities",
     "prediction",
@@ -105,6 +108,8 @@ pub const DEFAULT_ALLOWED_FIELDS: [&str; 53] = [
     "queries",
     "url",
 ];
+
+const MAX_EXTRA_BODY_DEPTH: usize = 8;
 
 const ALWAYS_FORWARDED_HEADERS: [&str; 2] = ["content-type", "accept"];
 
@@ -417,6 +422,20 @@ impl RequestFirewall {
             Some((p, q)) => (p, Some(q)),
             None => (path_and_query, None),
         };
+        let lower_path = path.to_ascii_lowercase();
+        if path.contains("..")
+            || path.contains("//")
+            || lower_path.contains("%2e")
+            || lower_path.contains("%2f")
+            || path.chars().any(char::is_whitespace)
+        {
+            return Err(FirewallViolation::new(
+                StatusCode::NOT_FOUND,
+                "path_not_allowed",
+                "only model calls are forwarded",
+            ));
+        }
+
         let is_portal_tool_path = self.config.portal_tool_paths.iter().any(|p| p == path);
         let gemini_model = if self.config.allow_gemini_paths {
             extract_gemini_path_model(path).map(|(m, act)| (m.to_owned(), act.to_owned()))
@@ -433,7 +452,24 @@ impl RequestFirewall {
             ));
         }
 
+        if let Some(q) = query_suffix
+            && !q.is_empty()
+        {
+            let is_gemini_stream = matches!(
+                gemini_model.as_ref(),
+                Some((_, action)) if action == "streamGenerateContent"
+            );
+            if !(is_gemini_stream && q == "alt=sse") {
+                return Err(FirewallViolation::new(
+                    StatusCode::FORBIDDEN,
+                    "disallowed_query_param",
+                    "arbitrary query parameters are forbidden in time-portal mode",
+                ));
+            }
+        }
+
         let raw_headers: Vec<(&str, &str)> = headers.into_iter().collect();
+        self.validate_headers(&raw_headers)?;
         self.check_host(&raw_headers)?;
         self.check_auth(&raw_headers)?;
 
@@ -464,7 +500,6 @@ impl RequestFirewall {
         })?;
 
         let mut out_path = path_and_query.to_owned();
-        let mut body_mutated = false;
         let (guest_model, upstream_model) = if let Some((g_model, action)) = gemini_model {
             let resolved = self.resolve_model_name(&g_model)?;
             if resolved != g_model {
@@ -479,7 +514,7 @@ impl RequestFirewall {
                 };
             }
             if obj.contains_key("model") {
-                let (_, up) = self.resolve_and_rewrite_body_model(obj, &mut body_mutated)?;
+                let (_, up) = self.resolve_and_rewrite_body_model(obj)?;
                 let _ = up;
             }
             (Some(g_model), Some(resolved))
@@ -487,31 +522,26 @@ impl RequestFirewall {
             // Portal tool calls (/search, /contents, /v1/context) do not require a `model` field,
             // but if one is supplied it must still satisfy `model_aliases` / `allowed_models`.
             if obj.contains_key("model") {
-                self.resolve_and_rewrite_body_model(obj, &mut body_mutated)?
+                self.resolve_and_rewrite_body_model(obj)?
             } else {
                 (None, None)
             }
         } else {
-            self.resolve_and_rewrite_body_model(obj, &mut body_mutated)?
+            self.resolve_and_rewrite_body_model(obj)?
         };
 
-        let body_stripped_before = stripped.len();
         self.inspect_tools_and_fields(obj, &mut stripped)?;
         self.inspect_temporal_tool_params(obj, &raw_headers, is_portal_tool_path, &mut stripped)?;
         self.inspect_strict_field_allowlist(obj, &mut stripped)?;
 
-        let out_body = if !body_mutated && stripped.len() == body_stripped_before {
-            Bytes::copy_from_slice(body)
-        } else {
-            let serialized = serde_json::to_vec(&json).map_err(|_| {
-                FirewallViolation::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "serialize_error",
-                    "failed to re-encode sanitized request",
-                )
-            })?;
-            Bytes::from(serialized)
-        };
+        let serialized = serde_json::to_vec(&json).map_err(|_| {
+            FirewallViolation::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serialize_error",
+                "failed to re-encode sanitized request",
+            )
+        })?;
+        let out_body = Bytes::from(serialized);
 
         Ok(InspectedRequest {
             path: out_path,
@@ -521,6 +551,54 @@ impl RequestFirewall {
             guest_model,
             upstream_model,
         })
+    }
+
+    fn validate_headers(&self, headers: &[(&str, &str)]) -> Result<(), FirewallViolation> {
+        let mut host_count = 0usize;
+        let mut accept_dt_count = 0usize;
+        let mut anthropic_ver_count = 0usize;
+        for &(name, value) in headers {
+            if name.contains('\r')
+                || name.contains('\n')
+                || value.contains('\r')
+                || value.contains('\n')
+            {
+                return Err(FirewallViolation::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_header",
+                    "header name and value must not contain CR or LF",
+                ));
+            }
+            if name.eq_ignore_ascii_case("host") {
+                host_count += 1;
+                if host_count > 1 {
+                    return Err(FirewallViolation::new(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate_header",
+                        "duplicate Host header is not allowed",
+                    ));
+                }
+            } else if name.eq_ignore_ascii_case("accept-datetime") {
+                accept_dt_count += 1;
+                if accept_dt_count > 1 {
+                    return Err(FirewallViolation::new(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate_header",
+                        "duplicate Accept-Datetime header is not allowed",
+                    ));
+                }
+            } else if name.eq_ignore_ascii_case("anthropic-version") {
+                anthropic_ver_count += 1;
+                if anthropic_ver_count > 1 {
+                    return Err(FirewallViolation::new(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate_header",
+                        "duplicate anthropic-version header is not allowed",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_host(&self, headers: &[(&str, &str)]) -> Result<(), FirewallViolation> {
@@ -583,6 +661,8 @@ impl RequestFirewall {
         stripped: &mut Vec<String>,
     ) -> Result<Vec<(String, String)>, FirewallViolation> {
         let mut out = Vec::new();
+        let mut anthropic_betas: Vec<String> = Vec::new();
+        let mut openai_betas: Vec<String> = Vec::new();
         for &(name, value) in headers {
             if ALWAYS_FORWARDED_HEADERS
                 .iter()
@@ -604,13 +684,9 @@ impl RequestFirewall {
                     stripped.push(format!("header:accept-encoding={}", value.trim()));
                 }
             } else if name.eq_ignore_ascii_case("anthropic-version") {
-                if self
-                    .config
-                    .allowed_anthropic_versions
-                    .iter()
-                    .any(|v| v == value.trim())
-                {
-                    out.push(("anthropic-version".to_owned(), value.trim().to_owned()));
+                let trimmed = value.trim();
+                if self.is_allowed_anthropic_version(trimmed) {
+                    out.push(("anthropic-version".to_owned(), trimmed.to_owned()));
                 } else {
                     match self.config.mode {
                         FirewallMode::Reject => {
@@ -621,7 +697,7 @@ impl RequestFirewall {
                             ));
                         }
                         FirewallMode::Strip => {
-                            stripped.push(format!("header:anthropic-version={}", value.trim()));
+                            stripped.push(format!("header:anthropic-version={trimmed}"));
                         }
                     }
                 }
@@ -632,7 +708,7 @@ impl RequestFirewall {
                     &self.config.allowed_anthropic_betas,
                     stripped,
                 )? {
-                    out.push(("anthropic-beta".to_owned(), kept));
+                    anthropic_betas.push(kept);
                 }
             } else if name.eq_ignore_ascii_case("accept-datetime") {
                 out.push(("accept-datetime".to_owned(), value.trim().to_owned()));
@@ -644,13 +720,30 @@ impl RequestFirewall {
                     stripped,
                 )?
             {
-                out.push(("openai-beta".to_owned(), kept));
+                openai_betas.push(kept);
             }
+        }
+        if !anthropic_betas.is_empty() {
+            out.push(("anthropic-beta".to_owned(), anthropic_betas.join(",")));
+        }
+        if !openai_betas.is_empty() {
+            out.push(("openai-beta".to_owned(), openai_betas.join(",")));
         }
         // Always prevent upstream from sending compressed bytes (`gzip`/`br`/`zstd`/`deflate`)
         // that would bypass response scrubbing.
         out.push(("accept-encoding".to_owned(), "identity".to_owned()));
         Ok(out)
+    }
+
+    fn is_allowed_anthropic_version(&self, version: &str) -> bool {
+        if self.config.allowed_anthropic_versions.is_empty() {
+            version == "2023-06-01"
+        } else {
+            self.config
+                .allowed_anthropic_versions
+                .iter()
+                .any(|v| v == version)
+        }
     }
 
     fn filter_beta_list(
@@ -686,7 +779,6 @@ impl RequestFirewall {
     fn resolve_and_rewrite_body_model(
         &self,
         obj: &mut serde_json::Map<String, Value>,
-        body_mutated: &mut bool,
     ) -> Result<(Option<String>, Option<String>), FirewallViolation> {
         let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
         match model {
@@ -694,7 +786,6 @@ impl RequestFirewall {
                 let upstream = self.resolve_model_name(&guest)?;
                 if upstream != guest {
                     obj.insert("model".to_owned(), Value::String(upstream.clone()));
-                    *body_mutated = true;
                 }
                 Ok((Some(guest), Some(upstream)))
             }
@@ -798,6 +889,9 @@ impl RequestFirewall {
                 }
             }
         }
+        if let Some(Value::Object(extra)) = obj.get_mut("extra_body") {
+            self.inspect_strict_field_allowlist(extra, stripped)?;
+        }
         Ok(())
     }
 
@@ -806,23 +900,73 @@ impl RequestFirewall {
         obj: &mut serde_json::Map<String, Value>,
         stripped: &mut Vec<String>,
     ) -> Result<(), FirewallViolation> {
-        for key in FORBIDDEN_TOP_LEVEL_KEYS {
-            if obj.contains_key(key) {
+        self.inspect_tools_and_fields_depth(obj, stripped, 0)
+    }
+
+    fn inspect_tools_and_fields_depth(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        stripped: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<(), FirewallViolation> {
+        if depth > MAX_EXTRA_BODY_DEPTH {
+            return Err(FirewallViolation::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_extra_body",
+                "extra_body recursion exceeds maximum depth",
+            ));
+        }
+
+        if depth > 0 {
+            let model_keys: Vec<String> = obj
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("model"))
+                .cloned()
+                .collect();
+            for key in model_keys {
                 match self.config.mode {
                     FirewallMode::Reject => {
                         return Err(FirewallViolation::new(
                             StatusCode::FORBIDDEN,
-                            "disallowed_server_tool",
-                            format!("top-level field {key:?} is forbidden in time-portal mode"),
+                            "disallowed_field",
+                            "model override inside extra_body is forbidden",
                         ));
                     }
                     FirewallMode::Strip => {
-                        obj.remove(key);
-                        stripped.push(format!("field:{key}"));
+                        obj.remove(&key);
+                        stripped.push(format!("field:extra_body.{key}"));
                     }
                 }
             }
         }
+
+        let forbidden_keys: Vec<String> = obj
+            .keys()
+            .filter(|k| {
+                let lower = k.to_ascii_lowercase();
+                FORBIDDEN_TOP_LEVEL_KEYS
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase() == lower)
+            })
+            .cloned()
+            .collect();
+        for key in forbidden_keys {
+            match self.config.mode {
+                FirewallMode::Reject => {
+                    return Err(FirewallViolation::new(
+                        StatusCode::FORBIDDEN,
+                        "disallowed_server_tool",
+                        format!("top-level field {key:?} is forbidden in time-portal mode"),
+                    ));
+                }
+                FirewallMode::Strip => {
+                    obj.remove(&key);
+                    stripped.push(format!("field:{key}"));
+                }
+            }
+        }
+
+        self.inspect_body_betas_and_version(obj, stripped)?;
 
         if let Some(tools_val) = obj.get_mut("tools") {
             let Some(tools) = tools_val.as_array_mut() else {
@@ -875,8 +1019,105 @@ impl RequestFirewall {
         }
 
         // Also inspect OpenAI-compatible `extra_body` wrappers if present.
-        if let Some(Value::Object(extra)) = obj.get_mut("extra_body") {
-            self.inspect_tools_and_fields(extra, stripped)?;
+        if let Some(extra_val) = obj.get_mut("extra_body") {
+            let Some(extra) = extra_val.as_object_mut() else {
+                return Err(FirewallViolation::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_extra_body",
+                    "extra_body must be a JSON object",
+                ));
+            };
+            self.inspect_tools_and_fields_depth(extra, stripped, depth + 1)?;
+        }
+
+        Ok(())
+    }
+
+    fn inspect_body_betas_and_version(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        stripped: &mut Vec<String>,
+    ) -> Result<(), FirewallViolation> {
+        if let Some(ver_val) = obj.get("anthropic_version") {
+            let Some(ver_str) = ver_val.as_str() else {
+                return Err(FirewallViolation::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_anthropic_version",
+                    "anthropic_version must be a string",
+                ));
+            };
+            let trimmed = ver_str.trim().to_owned();
+            if !self.is_allowed_anthropic_version(&trimmed) {
+                match self.config.mode {
+                    FirewallMode::Reject => {
+                        return Err(FirewallViolation::new(
+                            StatusCode::FORBIDDEN,
+                            "disallowed_anthropic_version",
+                            format!("anthropic_version {trimmed:?} is not allowlisted"),
+                        ));
+                    }
+                    FirewallMode::Strip => {
+                        obj.remove("anthropic_version");
+                        stripped.push(format!("field:anthropic_version={trimmed}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(betas_val) = obj.get_mut("betas") {
+            let combined_allowlist: Vec<String> = self
+                .config
+                .allowed_anthropic_betas
+                .iter()
+                .chain(self.config.allowed_openai_betas.iter())
+                .cloned()
+                .collect();
+            let mut remove_betas = false;
+            match betas_val {
+                Value::String(raw) => {
+                    if let Some(kept) =
+                        self.filter_beta_list("betas", raw, &combined_allowlist, stripped)?
+                    {
+                        *raw = kept;
+                    } else {
+                        remove_betas = true;
+                    }
+                }
+                Value::Array(items) => {
+                    let mut kept_items = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        let Some(raw) = item.as_str() else {
+                            return Err(FirewallViolation::new(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_betas",
+                                "betas array entries must be strings",
+                            ));
+                        };
+                        if let Some(kept) =
+                            self.filter_beta_list("betas", raw, &combined_allowlist, stripped)?
+                        {
+                            for tok in kept.split(',') {
+                                kept_items.push(Value::String(tok.to_owned()));
+                            }
+                        }
+                    }
+                    if kept_items.is_empty() {
+                        remove_betas = true;
+                    } else {
+                        *items = kept_items;
+                    }
+                }
+                _ => {
+                    return Err(FirewallViolation::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_betas",
+                        "betas must be a string or array of strings",
+                    ));
+                }
+            }
+            if remove_betas {
+                obj.remove("betas");
+            }
         }
 
         Ok(())
@@ -1756,5 +1997,348 @@ mod tests {
         assert_eq!(res.stripped.len(), 2);
         let parsed: Value = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(parsed, json!({"model": "gpt-4.1", "input": "hi"}));
+    }
+
+    #[test]
+    fn always_reserializes_canonical_json_eliminating_unicode_escape_smuggling() {
+        let fw = strict_fw();
+
+        // Escaped request key smuggling (`\u006dodel` / `\u0077eb_search_options`) is decoded and blocked.
+        let smuggled_model = br#"{"\u006dodel":"gpt-6-sol","input":"hi"}"#;
+        let err = fw
+            .inspect("POST", "/v1/responses", base_headers(), smuggled_model)
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.rule, "disallowed_model");
+
+        let smuggled_tool = br#"{"model":"gpt-4.1","\u0077eb_search_options":{"search_context_size":"high"},"input":"hi"}"#;
+        let err = fw
+            .inspect("POST", "/v1/responses", base_headers(), smuggled_tool)
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.rule, "disallowed_server_tool");
+
+        // Even when no mutation occurred, output bytes are canonicalized via serde_json::to_vec.
+        let raw_with_whitespace_and_escapes =
+            b"{  \"model\" : \"gpt-4.1\" ,  \"\\u0069nput\" : \"hello\"  }";
+        let inspected = fw
+            .inspect(
+                "POST",
+                "/v1/responses",
+                base_headers(),
+                raw_with_whitespace_and_escapes,
+            )
+            .expect("valid request");
+        assert_ne!(
+            inspected.body.as_ref(),
+            raw_with_whitespace_and_escapes.as_slice()
+        );
+        assert_eq!(
+            std::str::from_utf8(&inspected.body).unwrap(),
+            r#"{"input":"hello","model":"gpt-4.1"}"#
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_crlf_and_duplicate_headers_and_merges_beta_headers() {
+        let fw = strict_fw();
+        let body = json!({"model": "claude-sonnet-4-5", "messages": []}).to_string();
+
+        // CR/LF in header name or value -> 400 invalid_header
+        for bad in [("x-custom\r\n", "ok"), ("x-custom", "ok\r\nEvil: 1")] {
+            let mut hdrs = base_headers().to_vec();
+            hdrs.push(bad);
+            let err = fw
+                .inspect("POST", "/v1/messages", hdrs, body.as_bytes())
+                .unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.rule, "invalid_header");
+        }
+
+        // Duplicate Host, Accept-Datetime, and anthropic-version -> 400 duplicate_header
+        for dup in [
+            ("Host", "evil.example"),
+            ("Accept-Datetime", "2025-03-01T00:00:00Z"),
+            ("Anthropic-Version", "2023-06-01"),
+        ] {
+            let mut hdrs = base_headers().to_vec();
+            if dup.0 == "Accept-Datetime" {
+                hdrs.push(("accept-datetime", "2025-03-01T00:00:00Z"));
+            }
+            hdrs.push(dup);
+            let err = fw
+                .inspect("POST", "/v1/messages", hdrs, body.as_bytes())
+                .unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.rule, "duplicate_header");
+        }
+
+        // Multiple anthropic-beta / openai-beta headers are merged into one filtered header each.
+        let mut cfg = FirewallConfig::for_models(["claude-sonnet-4-5"]);
+        cfg.allowed_anthropic_betas = vec![
+            "prompt-caching-2024-07-31".into(),
+            "token-efficient-tools-2025-02-19".into(),
+        ];
+        cfg.allowed_openai_betas = vec!["assistants=v2".into(), "realtime=v1".into()];
+        let beta_fw = RequestFirewall::new(cfg);
+        let res = beta_fw
+            .inspect(
+                "POST",
+                "/v1/messages",
+                [
+                    ("content-type", "application/json"),
+                    ("anthropic-beta", "prompt-caching-2024-07-31"),
+                    ("Anthropic-Beta", "token-efficient-tools-2025-02-19"),
+                    ("openai-beta", "assistants=v2"),
+                    ("OpenAI-Beta", "realtime=v1"),
+                ],
+                body.as_bytes(),
+            )
+            .expect("merged beta headers allowed");
+        let ab: Vec<&str> = res
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "anthropic-beta")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            ab,
+            vec!["prompt-caching-2024-07-31,token-efficient-tools-2025-02-19"]
+        );
+        let ob: Vec<&str> = res
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "openai-beta")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(ob, vec!["assistants=v2,realtime=v1"]);
+    }
+
+    #[test]
+    fn rejects_path_smuggling_and_arbitrary_query_params() {
+        let fw = strict_fw();
+        let body = json!({"model": "gpt-4.1", "input": "hi"}).to_string();
+
+        for bad_path in [
+            "/v1/messages/../responses",
+            "/v1//messages",
+            "/v1beta/models/gemini-2.5-pro%2e%2e:generateContent",
+            "/v1beta/models/gemini-2.5-pro%2Ffoo:generateContent",
+            "/v1/messages ",
+        ] {
+            let err = fw
+                .inspect("POST", bad_path, base_headers(), body.as_bytes())
+                .unwrap_err();
+            assert_eq!(err.status, 404, "path={bad_path}");
+            assert_eq!(err.rule, "path_not_allowed");
+        }
+
+        for bad_query in [
+            "/v1/messages?foo=bar",
+            "/v1/responses?alt=sse",
+            "/v1beta/models/gemini-2.5-pro:generateContent?alt=sse",
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&extra=1",
+            "/search?snapshot_as_of=2025-03-01T00:00:00Z",
+        ] {
+            let err = fw
+                .inspect("POST", bad_query, base_headers(), body.as_bytes())
+                .unwrap_err();
+            assert_eq!(err.status, 403, "query={bad_query}");
+            assert_eq!(err.rule, "disallowed_query_param");
+        }
+
+        // Only `alt=sse` on Gemini `:streamGenerateContent` is permitted.
+        let gem_body = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]});
+        fw.inspect(
+            "POST",
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            base_headers(),
+            gem_body.to_string().as_bytes(),
+        )
+        .expect("alt=sse on streamGenerateContent allowed");
+    }
+
+    #[test]
+    fn validates_body_betas_anthropic_version_and_extra_body_hardening() {
+        let fw = strict_fw();
+
+        // Body-level disallowed `betas` (string or array) -> 403 disallowed_beta_header
+        for bad_betas in [
+            json!({"model": "claude-sonnet-4-5", "messages": [], "betas": "web-fetch-2025-09-10"}),
+            json!({"model": "claude-sonnet-4-5", "messages": [], "betas": ["prompt-caching-2024-07-31", "mcp-client-2025-04-04"]}),
+        ] {
+            let err = fw
+                .inspect(
+                    "POST",
+                    "/v1/messages",
+                    base_headers(),
+                    bad_betas.to_string().as_bytes(),
+                )
+                .unwrap_err();
+            assert_eq!(err.status, 403);
+            assert_eq!(err.rule, "disallowed_beta_header");
+        }
+
+        // Invalid `betas` type -> 400 invalid_betas
+        let err = fw
+            .inspect(
+                "POST",
+                "/v1/messages",
+                base_headers(),
+                json!({"model": "claude-sonnet-4-5", "messages": [], "betas": 123})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.rule, "invalid_betas");
+
+        // Body-level allowlisted `betas` + `anthropic_version` succeeds; bad `anthropic_version` fails.
+        fw.inspect(
+            "POST",
+            "/v1/messages",
+            base_headers(),
+            json!({
+                "model": "claude-sonnet-4-5",
+                "messages": [],
+                "betas": ["prompt-caching-2024-07-31"],
+                "anthropic_version": "2023-06-01"
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("allowlisted body betas and anthropic_version allowed");
+
+        let err = fw
+            .inspect(
+                "POST",
+                "/v1/messages",
+                base_headers(),
+                json!({
+                    "model": "claude-sonnet-4-5",
+                    "messages": [],
+                    "anthropic_version": "2099-01-01"
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.rule, "disallowed_anthropic_version");
+
+        // Case-insensitive forbidden top-level keys
+        let err = fw
+            .inspect(
+                "POST",
+                "/v1/messages",
+                base_headers(),
+                json!({"model": "claude-sonnet-4-5", "MCP_SERVERS": []})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.rule, "disallowed_server_tool");
+
+        // Non-object `extra_body` -> 400 invalid_extra_body
+        let err = fw
+            .inspect(
+                "POST",
+                "/v1/responses",
+                base_headers(),
+                json!({"model": "gpt-4.1", "input": "hi", "extra_body": ["bad"]})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.rule, "invalid_extra_body");
+
+        // `extra_body` recursion depth > 8 -> 400 invalid_extra_body
+        let mut deep = json!({"temperature": 0.1});
+        for _ in 0..9 {
+            deep = json!({"extra_body": deep});
+        }
+        if let Some(m) = deep.as_object_mut() {
+            m.insert("model".into(), json!("gpt-4.1"));
+            m.insert("input".into(), json!("hi"));
+        }
+        let err = fw
+            .inspect(
+                "POST",
+                "/v1/responses",
+                base_headers(),
+                deep.to_string().as_bytes(),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.rule, "invalid_extra_body");
+
+        // `model` inside `extra_body` -> 403 disallowed_field (Reject) / stripped (Strip)
+        let err = fw
+            .inspect(
+                "POST",
+                "/v1/responses",
+                base_headers(),
+                json!({"model": "gpt-4.1", "input": "hi", "extra_body": {"model": "gpt-6-sol"}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.rule, "disallowed_field");
+
+        // Recursive `strict_field_allowlist` inside `extra_body`
+        let strict_allow_fw = RequestFirewall::new(
+            FirewallConfig::for_models(["gpt-4.1"]).with_strict_field_allowlist(true),
+        );
+        strict_allow_fw
+            .inspect(
+                "POST",
+                "/v1/responses",
+                base_headers(),
+                json!({"model": "gpt-4.1", "input": "hi", "extra_body": {"temperature": 0.2}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .expect("allowlisted field inside extra_body allowed");
+        let err = strict_allow_fw
+            .inspect(
+                "POST",
+                "/v1/responses",
+                base_headers(),
+                json!({"model": "gpt-4.1", "input": "hi", "extra_body": {"debug_override": true}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.rule, "disallowed_field");
+
+        // Strip mode strips `extra_body.model`, `betas`, `anthropic_version`, and unknown allowlist fields.
+        let mut strip_cfg =
+            FirewallConfig::for_models(["claude-sonnet-4-5"]).with_strict_field_allowlist(true);
+        strip_cfg.mode = FirewallMode::Strip;
+        let strip_fw = RequestFirewall::new(strip_cfg);
+        let stripped = strip_fw
+            .inspect(
+                "POST",
+                "/v1/messages",
+                base_headers(),
+                json!({
+                    "model": "claude-sonnet-4-5",
+                    "messages": [],
+                    "betas": ["web-fetch-2025-09-10"],
+                    "anthropic_version": "2099-01-01",
+                    "extra_body": {"model": "gpt-6-sol", "temperature": 0.2, "sneaky": 1}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .expect("strip mode cleans disallowed body fields");
+        let parsed: Value = serde_json::from_slice(&stripped.body).unwrap();
+        assert!(parsed.get("betas").is_none());
+        assert!(parsed.get("anthropic_version").is_none());
+        assert_eq!(parsed["extra_body"], json!({"temperature": 0.2}));
     }
 }

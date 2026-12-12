@@ -80,41 +80,116 @@ class _HardenedProxyHandler(BaseHTTPRequestHandler):
         """Override to suppress default Server and wall-clock Date headers."""
         self.send_response_only(code, message)
 
-    def _read_request_body(self, max_bytes: int) -> bytes | None:
-        te = self.headers.get("Transfer-Encoding", "")
-        if "chunked" in te.lower():
+    def _read_request_body(self, max_bytes: int) -> bytes:
+        te_vals = self.headers.get_all("Transfer-Encoding", [])
+        cl_vals = self.headers.get_all("Content-Length", [])
+
+        if te_vals and cl_vals:
+            raise FirewallViolation(
+                status=400,
+                rule="invalid_request_headers",
+                detail="conflicting Transfer-Encoding and Content-Length headers",
+            )
+
+        if te_vals:
+            te_lower = ",".join(te_vals).lower()
+            if "chunked" not in te_lower:
+                raise FirewallViolation(
+                    status=400,
+                    rule="invalid_transfer_encoding",
+                    detail="unsupported Transfer-Encoding header",
+                )
             buf = bytearray()
             while True:
                 size_line = self.rfile.readline(64)
-                if not size_line:
-                    break
+                if not size_line or not size_line.endswith(b"\n"):
+                    raise FirewallViolation(
+                        status=400,
+                        rule="invalid_chunked_body",
+                        detail="truncated or malformed chunk size line",
+                    )
                 size_str = size_line.split(b";", 1)[0].strip()
-                chunk_len = int(size_str, 16)
+                if not size_str or any(c not in b"0123456789abcdefABCDEF" for c in size_str):
+                    raise FirewallViolation(
+                        status=400,
+                        rule="invalid_chunked_body",
+                        detail="invalid hexadecimal chunk size",
+                    )
+                try:
+                    chunk_len = int(size_str, 16)
+                except ValueError as exc:
+                    raise FirewallViolation(
+                        status=400,
+                        rule="invalid_chunked_body",
+                        detail="invalid hexadecimal chunk size",
+                    ) from exc
                 if chunk_len == 0:
                     while True:
                         trailer = self.rfile.readline(256)
-                        if not trailer or trailer in (b"\r\n", b"\n"):
+                        if not trailer:
+                            raise FirewallViolation(
+                                status=400,
+                                rule="invalid_chunked_body",
+                                detail="truncated chunked trailers",
+                            )
+                        if trailer in (b"\r\n", b"\n"):
                             break
                     break
                 if len(buf) + chunk_len > max_bytes:
-                    return None
+                    raise FirewallViolation(
+                        status=413,
+                        rule="body_too_large",
+                        detail="request body exceeds maximum allowed size",
+                    )
                 data = self.rfile.read(chunk_len)
+                if len(data) != chunk_len:
+                    raise FirewallViolation(
+                        status=400,
+                        rule="invalid_chunked_body",
+                        detail="truncated chunked request body",
+                    )
+                crlf = self.rfile.read(2)
+                if crlf != b"\r\n":
+                    raise FirewallViolation(
+                        status=400,
+                        rule="invalid_chunked_body",
+                        detail="missing CRLF after chunk payload",
+                    )
                 buf.extend(data)
-                _ = self.rfile.read(2)  # trailing CRLF
             return bytes(buf)
 
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        if not cl_vals:
             return b""
-        try:
-            length = int(raw_len.strip())
-        except ValueError:
-            return b""
-        if length < 0:
-            return b""
+        if len(cl_vals) > 1:
+            raise FirewallViolation(
+                status=400,
+                rule="invalid_content_length",
+                detail="multiple Content-Length headers are forbidden",
+            )
+        raw_len = cl_vals[0].strip()
+        if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
+            raise FirewallViolation(
+                status=400,
+                rule="invalid_content_length",
+                detail="Content-Length must be a non-negative integer",
+            )
+        length = int(raw_len)
         if length > max_bytes:
-            return None
-        return self.rfile.read(length) if length > 0 else b""
+            raise FirewallViolation(
+                status=413,
+                rule="body_too_large",
+                detail="request body exceeds maximum allowed size",
+            )
+        if length == 0:
+            return b""
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise FirewallViolation(
+                status=400,
+                rule="truncated_body",
+                detail="request body truncated before Content-Length",
+            )
+        return data
 
     def _send_json_error(self, status: int, rule: str, detail: str) -> None:
         body = _neutral_http_error(status, rule, detail, stealth=self.server.proxy.stealth)
@@ -159,15 +234,9 @@ class _HardenedProxyHandler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         proxy = self.server.proxy
         max_bytes = proxy.firewall.config.max_body_bytes
-        raw_body = self._read_request_body(max_bytes)
-        if raw_body is None:
-            self._send_json_error(
-                413, "body_too_large", "request body exceeds maximum allowed size"
-            )
-            return
-
         inbound_headers = list(self.headers.items())
         try:
+            raw_body = self._read_request_body(max_bytes)
             inspected = proxy.firewall.inspect(method, self.path, inbound_headers, raw_body)
         except FirewallViolation as exc:
             self._send_json_error(exc.status, exc.rule, exc.detail)
@@ -285,7 +354,8 @@ class HardenedLLMProxyServer:
         self,
         *,
         upstream_base_url: str,
-        as_of_epoch: int,
+        as_of: str | None = None,
+        as_of_epoch: int | None = None,
         upstream_api_key: str = "",
         anthropic_api_key: str | None = None,
         openai_api_key: str | None = None,
@@ -304,8 +374,17 @@ class HardenedLLMProxyServer:
         ssl_context: ssl.SSLContext | None = None,
         extra_upstream_headers: Mapping[str, str] | None = None,
     ) -> None:
+        fallback_epoch = (
+            firewall_config.as_of_epoch
+            if as_of is None and as_of_epoch is None and firewall_config is not None
+            else None
+        )
+        resolved_epoch = normalize_as_of_epoch(
+            as_of=as_of,
+            as_of_epoch=as_of_epoch if as_of_epoch is not None else fallback_epoch,
+        )
         self.upstream_base_url = upstream_base_url.rstrip("/")
-        self.as_of_epoch = as_of_epoch
+        self.as_of_epoch = resolved_epoch
         self.upstream_api_key = upstream_api_key
         self.anthropic_api_key = anthropic_api_key
         self.openai_api_key = openai_api_key
@@ -323,9 +402,9 @@ class HardenedLLMProxyServer:
         self.ssl_context = ssl_context
         self.extra_upstream_headers = dict(extra_upstream_headers or {})
 
-        cfg = firewall_config or FirewallConfig(as_of_epoch=as_of_epoch)
+        cfg = firewall_config or FirewallConfig(as_of_epoch=resolved_epoch)
         if cfg.as_of_epoch is None:
-            cfg.as_of_epoch = as_of_epoch
+            cfg.as_of_epoch = resolved_epoch
         self.firewall = RequestFirewall(cfg)
 
         self._httpd: _ProxyThreadingHTTPServer | None = None
@@ -375,11 +454,20 @@ class HardenedLLMProxyServer:
         for ek, ev in self.extra_upstream_headers.items():
             headers[ek] = ev
 
+    def bind(self) -> HardenedLLMProxyServer:
+        """Binds the listening socket without starting the accept loop."""
+        if self._httpd is None:
+            self._httpd = _ProxyThreadingHTTPServer(
+                (self.host, self.port), _HardenedProxyHandler, self
+            )
+        return self
+
     def start(self) -> HardenedLLMProxyServer:
         """Starts the proxy server in a background daemon thread."""
-        if self._httpd is not None:
+        if self._thread is not None and self._thread.is_alive():
             return self
-        self._httpd = _ProxyThreadingHTTPServer((self.host, self.port), _HardenedProxyHandler, self)
+        self.bind()
+        assert self._httpd is not None
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
             name="epochal-hardened-proxy",
@@ -390,10 +478,8 @@ class HardenedLLMProxyServer:
 
     def serve_forever(self) -> None:
         """Starts the proxy server and blocks until shut down."""
-        if self._httpd is None:
-            self._httpd = _ProxyThreadingHTTPServer(
-                (self.host, self.port), _HardenedProxyHandler, self
-            )
+        self.bind()
+        assert self._httpd is not None
         self._httpd.serve_forever()
 
     def stop(self) -> None:

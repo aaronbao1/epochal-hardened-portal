@@ -83,6 +83,15 @@ def _replace_fields(obj: Any, **updates: Any) -> Any:
     return obj
 
 
+def _extract_sanitized_dict(
+    inspected: InspectedRequest, original: Mapping[str, Any]
+) -> dict[str, Any]:
+    sanitized_body = json.loads(inspected.body.decode("utf-8"))
+    if not isinstance(sanitized_body, dict):
+        return {}
+    return {k: sanitized_body[k] for k in original if k in sanitized_body}
+
+
 @dataclasses.dataclass(slots=True)
 class PortalSearchHit:
     rank: int
@@ -352,7 +361,7 @@ class HardenedPortalWrapper:
         if value is None:
             return None
         if isinstance(value, str):
-            return scrubber._scrub_fallback_text(value, in_error)
+            return scrubber.scrub_text(value, in_error_context=in_error)
         return scrubber.scrub_json_value(value, in_error_context=in_error)
 
     def search(
@@ -369,7 +378,9 @@ class HardenedPortalWrapper:
             payload.update(extra_params)
 
         try:
-            cutoff_dt, _ = self._validate_portal_call("/v1/time-portal/search", eff_as_of, payload)
+            cutoff_dt, inspected = self._validate_portal_call(
+                "/v1/time-portal/search", eff_as_of, payload
+            )
         except FirewallViolation as exc:
             err_msg = self._format_violation_error(exc)
             return PortalSearchResponse(
@@ -389,8 +400,11 @@ class HardenedPortalWrapper:
         if self.inner is None:
             raise RuntimeError("HardenedPortalWrapper has no inner backend for search()")
 
+        sanitized_extra = (
+            _extract_sanitized_dict(inspected, extra_params) if extra_params is not None else None
+        )
         raw_resp = self.inner.search(
-            query, as_of=eff_as_of, num_results=num_results, extra_params=extra_params
+            query, as_of=eff_as_of, num_results=num_results, extra_params=sanitized_extra
         )
         cutoff_epoch = int(cutoff_dt.timestamp())
         scrubber = self._scrubber(cutoff_epoch)
@@ -413,8 +427,12 @@ class HardenedPortalWrapper:
 
             raw_url = str(getattr(hit, "url", ""))
             clean_url = _strip_archive_params(raw_url) if self.strip_archive_url_params else raw_url
-            clean_title = scrubber._scrub_fallback_text(str(getattr(hit, "title", "")), False)
-            clean_snippet = scrubber._scrub_fallback_text(str(getattr(hit, "snippet", "")), False)
+            clean_title = scrubber.scrub_text(
+                str(getattr(hit, "title", "")), in_error_context=False
+            )
+            clean_snippet = scrubber.scrub_text(
+                str(getattr(hit, "snippet", "")), in_error_context=False
+            )
             clean_hits.append(
                 _replace_fields(
                     hit,
@@ -481,7 +499,9 @@ class HardenedPortalWrapper:
             payload.update(extra_params)
 
         try:
-            cutoff_dt, _ = self._validate_portal_call("/v1/time-portal/fetch", eff_as_of, payload)
+            cutoff_dt, inspected = self._validate_portal_call(
+                "/v1/time-portal/fetch", eff_as_of, payload
+            )
         except FirewallViolation as exc:
             err_msg = self._format_violation_error(exc)
             return PortalFetchResponse(
@@ -503,8 +523,11 @@ class HardenedPortalWrapper:
         if self.inner is None:
             raise RuntimeError("HardenedPortalWrapper has no inner backend for fetch()")
 
-        if extra_params:
-            raw_resp = self.inner.fetch(url, as_of=eff_as_of, fmt=fmt, extra_params=extra_params)
+        sanitized_extra = (
+            _extract_sanitized_dict(inspected, extra_params) if extra_params is not None else None
+        )
+        if sanitized_extra:
+            raw_resp = self.inner.fetch(url, as_of=eff_as_of, fmt=fmt, extra_params=sanitized_extra)
         else:
             raw_resp = self.inner.fetch(url, as_of=eff_as_of, fmt=fmt)
 
@@ -523,7 +546,9 @@ class HardenedPortalWrapper:
         clean_final_url = (
             _strip_archive_params(raw_final_url) if self.strip_archive_url_params else raw_final_url
         )
-        clean_content = scrubber._scrub_fallback_text(str(getattr(raw_resp, "content", "")), False)
+        clean_content = scrubber.scrub_text(
+            str(getattr(raw_resp, "content", "")), in_error_context=False
+        )
         clean_page_error = self._scrub_dict_or_str(
             scrubber, getattr(raw_resp, "page_error", None), in_error=True
         )
@@ -581,7 +606,7 @@ class HardenedPortalWrapper:
             payload.update(params)
 
         try:
-            cutoff_dt, _ = self._validate_portal_call("/v1/context", eff_as_of, payload)
+            cutoff_dt, inspected = self._validate_portal_call("/v1/context", eff_as_of, payload)
         except FirewallViolation as exc:
             err_msg = self._format_violation_error(exc)
             return PortalWorldEntityResponse(
@@ -602,7 +627,12 @@ class HardenedPortalWrapper:
         if self.inner is None:
             raise RuntimeError("HardenedPortalWrapper has no inner backend for world_entity()")
 
-        raw_resp = self.inner.world_entity(kind, query_or_id, as_of=eff_as_of, params=params)
+        sanitized_params = (
+            _extract_sanitized_dict(inspected, params) if params is not None else None
+        )
+        raw_resp = self.inner.world_entity(
+            kind, query_or_id, as_of=eff_as_of, params=sanitized_params
+        )
         cutoff_epoch = int(cutoff_dt.timestamp())
         scrubber = self._scrubber(cutoff_epoch)
 
@@ -769,11 +799,14 @@ class HardenedPortalWrapper:
         try:
             nested_args = params.get("arguments")
             outer_params = dict(params)
+            inspected_args: InspectedRequest | None = None
             if isinstance(nested_args, Mapping):
                 outer_params.pop("arguments", None)
                 outer_params.pop("name", None)
-                self._validate_portal_call("/v1/time-portal/search", eff_as_of, nested_args)
-            cutoff_dt, _ = self._validate_portal_call(
+                _, inspected_args = self._validate_portal_call(
+                    "/v1/time-portal/search", eff_as_of, nested_args
+                )
+            cutoff_dt, inspected_outer = self._validate_portal_call(
                 "/v1/time-portal/search", eff_as_of, outer_params
             )
         except FirewallViolation as exc:
@@ -792,7 +825,14 @@ class HardenedPortalWrapper:
         if self.inner is None:
             raise RuntimeError("HardenedPortalWrapper has no inner backend for mcp_call()")
 
-        raw_resp = self.inner.mcp_call(method, params, as_of=eff_as_of)
+        sanitized_params = _extract_sanitized_dict(inspected_outer, outer_params)
+        if isinstance(nested_args, Mapping):
+            if "name" in params:
+                sanitized_params["name"] = params["name"]
+            if inspected_args is not None:
+                sanitized_params["arguments"] = _extract_sanitized_dict(inspected_args, nested_args)
+
+        raw_resp = self.inner.mcp_call(method, sanitized_params, as_of=eff_as_of)
         cutoff_epoch = int(cutoff_dt.timestamp())
         raw_resp_headers = getattr(raw_resp, "headers", {})
         try:

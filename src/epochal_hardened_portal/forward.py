@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import email.utils
 import secrets
@@ -119,12 +120,46 @@ def _parse_headers(lines: list[bytes]) -> list[tuple[str, str]]:
     return headers
 
 
+class _BadHttpRequestError(ValueError):
+    """Raised when an inbound HTTP request violates framing invariants."""
+
+
 def _get_header(headers: list[tuple[str, str]], name: str) -> str | None:
     target = name.lower()
     for k, v in headers:
         if k.lower() == target:
             return v
     return None
+
+
+def _connection_tokens(headers: list[tuple[str, str]]) -> set[str]:
+    tokens: set[str] = set()
+    for k, v in headers:
+        if k.lower() == "connection":
+            for part in v.split(","):
+                tok = part.strip().lower()
+                if tok:
+                    tokens.add(tok)
+    return tokens
+
+
+def _validate_request_framing(headers: list[tuple[str, str]]) -> tuple[bool, int | None]:
+    te_vals = [v for k, v in headers if k.lower() == "transfer-encoding"]
+    cl_vals = [v for k, v in headers if k.lower() == "content-length"]
+    if te_vals and cl_vals:
+        raise _BadHttpRequestError("conflicting Transfer-Encoding and Content-Length headers")
+    if te_vals:
+        if "chunked" not in ",".join(te_vals).lower():
+            raise _BadHttpRequestError("unsupported Transfer-Encoding")
+        return True, None
+    if cl_vals:
+        if len(cl_vals) > 1:
+            raise _BadHttpRequestError("multiple Content-Length headers are forbidden")
+        trimmed = cl_vals[0].strip()
+        if not trimmed or not trimmed.isascii() or not trimmed.isdigit():
+            raise _BadHttpRequestError("invalid Content-Length header")
+        return False, int(trimmed)
+    return False, None
 
 
 def _get_content_length(headers: list[tuple[str, str]]) -> int | None:
@@ -168,7 +203,12 @@ def _send_chunk(sock: socket.socket, data: bytes) -> None:
     sock.sendall(b"\r\n")
 
 
-def _forward_chunked_raw(reader: _BufferedSocketReader, dst: socket.socket) -> None:
+def _forward_chunked_raw(
+    reader: _BufferedSocketReader,
+    dst: socket.socket,
+    *,
+    strip_trailers: bool = False,
+) -> None:
     while True:
         size_line = reader.read_line()
         if size_line is None:
@@ -181,9 +221,14 @@ def _forward_chunked_raw(reader: _BufferedSocketReader, dst: socket.socket) -> N
                 trailer = reader.read_line()
                 if trailer is None:
                     return
-                dst.sendall(trailer)
                 if trailer in (b"\r\n", b"\n"):
+                    dst.sendall(trailer)
                     return
+                if strip_trailers and b":" in trailer:
+                    t_name = trailer.split(b":", 1)[0].decode("latin-1").strip().lower()
+                    if t_name in _STRIPPED_HTTP_HEADERS:
+                        continue
+                dst.sendall(trailer)
         payload = reader.read_exact(chunk_len)
         dst.sendall(payload)
         crlf = reader.read_exact(2)
@@ -267,7 +312,10 @@ class _HttpForwardHandler(socketserver.BaseRequestHandler):
                 req_line_bytes = req_lines[0]
                 req_parts = req_line_bytes.decode("latin-1").split(" ", 2)
                 req_method = req_parts[0].upper() if req_parts else "GET"
+                req_version = req_parts[2].strip().upper() if len(req_parts) >= 3 else "HTTP/1.1"
                 req_headers = _parse_headers(req_lines[1:])
+
+                req_is_chunked, req_cl = _validate_request_framing(req_headers)
 
                 # Force identity encoding if scrubbing response bodies
                 out_req_head = bytearray(req_line_bytes + b"\r\n")
@@ -280,14 +328,12 @@ class _HttpForwardHandler(socketserver.BaseRequestHandler):
                 out_req_head.extend(b"\r\n")
                 upstream_sock.sendall(out_req_head)
 
-                if _is_chunked(req_headers):
+                if req_is_chunked:
                     _forward_chunked_raw(client_reader, upstream_sock)
-                else:
-                    req_cl = _get_content_length(req_headers)
-                    if req_cl is not None and req_cl > 0:
-                        _forward_exact(client_reader, upstream_sock, req_cl)
+                elif req_cl is not None and req_cl > 0:
+                    _forward_exact(client_reader, upstream_sock, req_cl)
 
-                req_conn = (_get_header(req_headers, "connection") or "").lower()
+                req_tokens = _connection_tokens(req_headers)
 
                 # Read upstream response (loop over 1xx interim responses if any)
                 while True:
@@ -297,14 +343,26 @@ class _HttpForwardHandler(socketserver.BaseRequestHandler):
                     resp_lines = resp_head[:-4].split(b"\r\n")
                     status_line = resp_lines[0]
                     status_parts = status_line.decode("latin-1").split(" ", 2)
-                    status_code = int(status_parts[1]) if len(status_parts) >= 2 else 200
+                    resp_version = status_parts[0].strip().upper() if status_parts else "HTTP/1.1"
+                    if len(status_parts) < 2:
+                        client_sock.sendall(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        return
+                    try:
+                        status_code = int(status_parts[1])
+                    except ValueError:
+                        client_sock.sendall(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        return
                     if 100 <= status_code < 200 and status_code != 101:
                         client_sock.sendall(resp_head)
                         continue
                     resp_headers = _parse_headers(resp_lines[1:])
                     break
 
-                resp_conn = (_get_header(resp_headers, "connection") or "").lower()
+                resp_tokens = _connection_tokens(resp_headers)
                 no_body = req_method == "HEAD" or status_code in (204, 304)
                 chunked_resp = _is_chunked(resp_headers)
                 resp_cl = _get_content_length(resp_headers)
@@ -389,6 +447,8 @@ class _HttpForwardHandler(socketserver.BaseRequestHandler):
                         scrubbed_body = scrubber.push(bytes(raw_chunks)) + scrubber.finish()
                         head_out = bytearray(status_line + b"\r\n")
                         for hk, hv in sanitized_headers:
+                            if hk.lower() == "connection":
+                                continue
                             head_out.extend(f"{hk}: {hv}\r\n".encode("latin-1"))
                         head_out.extend(b"Connection: close\r\n\r\n")
                         client_sock.sendall(head_out)
@@ -402,7 +462,7 @@ class _HttpForwardHandler(socketserver.BaseRequestHandler):
                     head_out.extend(b"\r\n")
                     client_sock.sendall(head_out)
                     if chunked_resp:
-                        _forward_chunked_raw(upstream_reader, client_sock)
+                        _forward_chunked_raw(upstream_reader, client_sock, strip_trailers=True)
                     elif resp_cl is not None:
                         if resp_cl > 0:
                             _forward_exact(upstream_reader, client_sock, resp_cl)
@@ -414,9 +474,26 @@ class _HttpForwardHandler(socketserver.BaseRequestHandler):
                             client_sock.sendall(piece)
                         break
 
-                if req_conn == "close" or resp_conn == "close":
+                if (
+                    "close" in req_tokens
+                    or "close" in resp_tokens
+                    or (resp_version == "HTTP/1.0" and "keep-alive" not in resp_tokens)
+                    or (req_version == "HTTP/1.0" and "keep-alive" not in req_tokens)
+                ):
                     break
-        except (OSError, ValueError, UnsupportedEncodingError):
+        except _BadHttpRequestError:
+            with contextlib.suppress(OSError):
+                client_sock.sendall(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            return
+        except UnsupportedEncodingError:
+            with contextlib.suppress(OSError):
+                client_sock.sendall(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            return
+        except (OSError, ValueError):
             return
         finally:
             upstream_sock.close()

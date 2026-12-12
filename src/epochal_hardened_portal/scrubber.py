@@ -167,6 +167,10 @@ _ISO_DATETIME_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b",
     re.IGNORECASE,
 )
+_NAIVE_ISO_DATETIME_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?!\.\d|[0-9Zz]|[+-]\d{2})\b",
+    re.IGNORECASE,
+)
 _COMPACT_ISO_RE = re.compile(
     r"\b(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])T"
     r"([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})\b"
@@ -600,6 +604,21 @@ def _parse_iso(raw: str) -> dt.datetime | None:
     return parsed.astimezone(dt.UTC)
 
 
+def _parse_naive_iso(raw: str) -> dt.datetime | None:
+    if _NAIVE_ISO_DATETIME_RE.fullmatch(raw) is None:
+        return None
+    candidate = raw
+    if len(candidate) > 10 and candidate[10] in (" ", "t"):
+        candidate = candidate[:10] + "T" + candidate[11:]
+    try:
+        parsed = dt.datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return None
+    return parsed.replace(tzinfo=dt.UTC)
+
+
 def _parse_compact_iso(raw: str) -> dt.datetime | None:
     match = _COMPACT_ISO_RE.fullmatch(raw)
     if match is None:
@@ -930,6 +949,14 @@ class StreamingScrubber:
                     return True, self.config.as_of_rfc3339
                 return True, val
 
+            naive_dt = _parse_naive_iso(norm_str)
+            if naive_dt is not None:
+                if self._is_after_cutoff(naive_dt):
+                    self.stats.temporal_fields_rewritten += 1
+                    self.stats.timestamps_clamped += 1
+                    return True, self.config.as_of_dt.strftime("%Y-%m-%dT%H:%M:%S")
+                return True, val
+
             try:
                 parsed_date = dt.date.fromisoformat(norm_str)
             except ValueError:
@@ -1186,6 +1213,21 @@ class StreamingScrubber:
             s = _ISO_DATETIME_RE.sub(_repl_iso, s)
             self.stats.timestamps_clamped += clamped
 
+        if _NAIVE_ISO_DATETIME_RE.search(s):
+            as_of_naive = self.config.as_of_dt.strftime("%Y-%m-%dT%H:%M:%S")
+            clamped = 0
+
+            def _repl_naive_iso(match: re.Match[str]) -> str:
+                nonlocal clamped
+                parsed = _parse_naive_iso(match.group(0))
+                if parsed is not None and self._is_after_cutoff(parsed):
+                    clamped += 1
+                    return as_of_naive
+                return match.group(0)
+
+            s = _NAIVE_ISO_DATETIME_RE.sub(_repl_naive_iso, s)
+            self.stats.timestamps_clamped += clamped
+
         if _COMPACT_ISO_RE.search(s):
             as_of_compact = self.config.as_of_compact_iso
             clamped = 0
@@ -1217,7 +1259,10 @@ class StreamingScrubber:
             self.stats.timestamps_clamped += clamped
 
         is_err_field = in_error_ctx or lower_key in ("message", "detail", "error", "deprecation")
-        if self.config.scrub_error_dates and is_err_field and _ISO_DATE_IN_ERROR_RE.search(s):
+        is_temporal_field = lower_key in TEMPORAL_KEYS
+        if (
+            (self.config.scrub_error_dates and is_err_field) or is_temporal_field
+        ) and _ISO_DATE_IN_ERROR_RE.search(s):
             as_of_date = self.config.as_of_date
             as_of_date_str = as_of_date.isoformat()
             clamped = 0
@@ -1387,6 +1432,7 @@ class StreamingScrubber:
             shadow_scrubbed = False
             if (
                 _ISO_DATETIME_RE.search(normalized)
+                or _NAIVE_ISO_DATETIME_RE.search(normalized)
                 or _COMPACT_ISO_RE.search(normalized)
                 or _BARE_TEN_DIGIT_EPOCH_RE.search(normalized)
             ):
@@ -1402,6 +1448,18 @@ class StreamingScrubber:
                     return match.group(0)
 
                 temp = _ISO_DATETIME_RE.sub(_repl_fw_iso, temp)
+
+                as_of_naive = self.config.as_of_dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+                def _repl_fw_naive_iso(match: re.Match[str]) -> str:
+                    nonlocal shadow_scrubbed
+                    parsed = _parse_naive_iso(match.group(0))
+                    if parsed is not None and self._is_after_cutoff(parsed):
+                        shadow_scrubbed = True
+                        return as_of_naive
+                    return match.group(0)
+
+                temp = _NAIVE_ISO_DATETIME_RE.sub(_repl_fw_naive_iso, temp)
 
                 as_of_compact = self.config.as_of_compact_iso
 
@@ -1502,6 +1560,10 @@ class StreamingScrubber:
             elif raw > as_of_f:
                 return True
         return False
+
+    def scrub_text(self, text: str, *, in_error_context: bool = False) -> str:
+        """Scrubs a complete text string using this scrubber's configuration and stats."""
+        return self._scrub_fallback_text(text, in_error_context)
 
     def _scrub_fallback_text(self, raw: str, in_error_ctx: bool) -> str:
         decoded = _decode_ascii_unicode_escapes(raw)
@@ -1618,7 +1680,7 @@ def scrub_text(
         scrub_error_dates=scrub_error_dates,
     )
     scrubber = StreamingScrubber(cfg)
-    return scrubber._scrub_fallback_text(text, in_error_context)
+    return scrubber.scrub_text(text, in_error_context=in_error_context)
 
 
 def scrub_json_value(
