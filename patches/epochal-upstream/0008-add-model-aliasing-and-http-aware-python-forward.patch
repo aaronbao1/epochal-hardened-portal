@@ -1,0 +1,861 @@
+From 4bfba422312a1db108943ca23bca88f7f40fba7a Mon Sep 17 00:00:00 2001
+From: Epochal Hardened Portal Contributors
+ <contributors@epochal-hardened-portal.local>
+Date: Fri, 11 Dec 2026 18:29:26 -0800
+Subject: [PATCH] Add era-neutral model aliasing and HTTP-aware Python
+ forward_http
+
+---
+ cli/src/session/harness.rs                    |  49 +++-
+ cli/src/session/mod.rs                        |   9 +-
+ cli/src/session/proxy.rs                      |  74 +++++-
+ cli/src/session/proxy_tests.rs                |  59 +++++
+ cli/src/session/scrub.rs                      |  40 ++++
+ python/sandbox/src/epochal/sandbox/_async.py  |  22 +-
+ python/sandbox/src/epochal/sandbox/_sync.py   |  18 +-
+ python/sandbox/src/epochal/sandbox/_tunnel.py | 213 +++++++++++++++++-
+ python/sandbox/tests/test_sandbox.py          |  33 +++
+ python/sandbox/tests/test_tunnel.py           |  34 +++
+ 10 files changed, 512 insertions(+), 39 deletions(-)
+
+diff --git a/cli/src/session/harness.rs b/cli/src/session/harness.rs
+index ee9023d..d03ddc3 100644
+--- a/cli/src/session/harness.rs
++++ b/cli/src/session/harness.rs
+@@ -7,10 +7,26 @@ use clap::ValueEnum;
+ use serde_json::json;
+ 
+ pub const PORT: u16 = 8787;
++/// Era-neutral primary model alias exposed inside the sandbox VM (F-03).
++pub const GUEST_MODEL_ALIAS: &str = "assistant";
++/// Era-neutral small/secondary model alias exposed inside the sandbox VM (F-03).
++pub const GUEST_SMALL_MODEL_ALIAS: &str = "assistant-small";
+ /// The MCP server's name, which the harness prefixes to its tools: `mcp__epochal__web_search`.
+ const MCP_NAME: &str = "epochal";
+ const PLACEHOLDER_KEY: &str = "epochal-local-proxy";
+ 
++/// Builds the `guest_alias -> upstream_real_model` mapping for [`GUEST_MODEL_ALIAS`] and
++/// [`GUEST_SMALL_MODEL_ALIAS`].
++pub fn era_neutral_aliases(model: &str, small_model: Option<&str>) -> BTreeMap<String, String> {
++    let mut aliases = BTreeMap::new();
++    aliases.insert(GUEST_MODEL_ALIAS.to_owned(), model.to_owned());
++    aliases.insert(
++        GUEST_SMALL_MODEL_ALIAS.to_owned(),
++        small_model.unwrap_or(model).to_owned(),
++    );
++    aliases
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+ pub enum Harness {
+     Claude,
+@@ -68,7 +84,20 @@ pub struct Task<'a> {
+     pub max_turns: Option<u32>,
+ }
+ 
+-impl Task<'_> {
++impl<'a> Task<'a> {
++    /// Returns a copy of this task with `model` and `small_model` replaced by era-neutral aliases
++    /// (`assistant` / `assistant-small`) so real model release names never enter the sandbox VM.
++    pub fn with_era_neutral_aliases(&self) -> Task<'a> {
++        Task {
++            harness: self.harness,
++            model: GUEST_MODEL_ALIAS,
++            small_model: GUEST_SMALL_MODEL_ALIAS,
++            prompt: self.prompt,
++            cwd: self.cwd,
++            max_turns: self.max_turns,
++        }
++    }
++
+     pub fn launch(&self) -> Launch {
+         let base = format!("http://127.0.0.1:{PORT}");
+         let mcp = format!("{base}/mcp");
+@@ -272,4 +301,22 @@ mod tests {
+             assert!(config.lines().any(|l| l == line), "{line} in\n{config}");
+         }
+     }
++
++    #[test]
++    fn era_neutral_aliases_hide_real_model_names_across_all_harnesses() {
++        for harness in [Harness::Claude, Harness::Codex, Harness::Grok] {
++            let l = task(harness).with_era_neutral_aliases().launch();
++            for val in l.env.values() {
++                assert!(!val.contains("deepseek-v4-pro"), "{val}");
++                assert!(!val.contains("claude-haiku-5-5"), "{val}");
++            }
++            for arg in &l.argv {
++                assert!(!arg.contains("deepseek-v4-pro"), "{arg}");
++                assert!(!arg.contains("claude-haiku-5-5"), "{arg}");
++            }
++        }
++        let aliases = era_neutral_aliases("claude-sonnet-5-5", Some("claude-haiku-5-5"));
++        assert_eq!(aliases[GUEST_MODEL_ALIAS], "claude-sonnet-5-5");
++        assert_eq!(aliases[GUEST_SMALL_MODEL_ALIAS], "claude-haiku-5-5");
++    }
+ }
+diff --git a/cli/src/session/mod.rs b/cli/src/session/mod.rs
+index 94e5a90..63d4b90 100644
+--- a/cli/src/session/mod.rs
++++ b/cli/src/session/mod.rs
+@@ -391,7 +391,8 @@ async fn app(
+         prompt: &job.prompt,
+         cwd: &cfg.cwd,
+         max_turns: cfg.max_turns,
+-    };
++    }
++    .with_era_neutral_aliases();
+     let launch = task.launch();
+     let mut cmd = sb
+         .command(launch.argv)
+@@ -500,8 +501,10 @@ async fn prepare(
+     if let Some(small) = &cfg.small_model {
+         allowed.push(small.clone());
+     }
+-    let endpoint =
+-        Endpoint::new(upstream.clone(), sb.as_of().timestamp())?.with_allowed_models(allowed);
++    let aliases = harness::era_neutral_aliases(&job.model, cfg.small_model.as_deref());
++    let endpoint = Endpoint::new(upstream.clone(), sb.as_of().timestamp())?
++        .with_allowed_models(allowed)
++        .with_model_aliases(aliases);
+     let tunnel = sb
+         .serve_http(harness::PORT, proxy::router(endpoint, web.clone()))
+         .await
+diff --git a/cli/src/session/proxy.rs b/cli/src/session/proxy.rs
+index c0d7e27..b3eb5e5 100644
+--- a/cli/src/session/proxy.rs
++++ b/cli/src/session/proxy.rs
+@@ -3,6 +3,8 @@
+ //! endpoint with the user's key after passing a temporal request firewall; responses come back
+ //! scrubbed of the present.
+ 
++use std::collections::BTreeMap;
++
+ use anyhow::Result;
+ use axum::Router;
+ use axum::body::{Body, to_bytes};
+@@ -96,6 +98,8 @@ pub struct Endpoint {
+     as_of_epoch: i64,
+     /// Allowed model IDs for this session (empty disables model pinning).
+     allowed_models: Vec<String>,
++    /// Bidirectional era-neutral model aliases (`guest_alias -> upstream_real_model`).
++    model_aliases: BTreeMap<String, String>,
+     /// Per-session key for deterministic ID pseudonymization across calls/chunks.
+     session_key: SessionKey,
+ }
+@@ -107,6 +111,7 @@ impl Endpoint {
+             upstream,
+             as_of_epoch,
+             allowed_models: Vec::new(),
++            model_aliases: BTreeMap::new(),
+             session_key: SessionKey::new(),
+         })
+     }
+@@ -119,6 +124,14 @@ impl Endpoint {
+         self.allowed_models = models.into_iter().map(Into::into).collect();
+         self
+     }
++
++    /// Configures era-neutral model aliases (`guest_alias -> upstream_real_model`).
++    /// When non-empty, guest requests must specify a configured alias (raw model probes are
++    /// rejected with HTTP 403) and outbound bodies are rewritten to the mapped upstream model.
++    pub fn with_model_aliases(mut self, aliases: BTreeMap<String, String>) -> Self {
++        self.model_aliases = aliases;
++        self
++    }
+ }
+ 
+ pub fn router(endpoint: Endpoint, tools: Tools) -> Router {
+@@ -139,12 +152,17 @@ fn bad_request(message: &str) -> Box<Response> {
+     Box::new((StatusCode::BAD_REQUEST, [(CONTENT_TYPE, JSON)], body).into_response())
+ }
+ 
++struct CheckedRequest {
++    guest_model: Option<String>,
++    rewritten_body: Option<Vec<u8>>,
++}
++
+ /// Inspects headers and body against the temporal firewall before forwarding to upstream.
+ fn firewall_check(
+     endpoint: &Endpoint,
+     headers: &HeaderMap,
+     body: &[u8],
+-) -> Result<Option<String>, Box<Response>> {
++) -> Result<CheckedRequest, Box<Response>> {
+     if let Some(ver) = headers
+         .get("anthropic-version")
+         .and_then(|v| v.to_str().ok())
+@@ -166,14 +184,42 @@ fn firewall_check(
+         }
+     }
+ 
+-    let json: Value = serde_json::from_slice(body)
++    let mut json: Value = serde_json::from_slice(body)
+         .map_err(|_| bad_request("model call body must be a valid JSON object"))?;
+-    let Some(obj) = json.as_object() else {
++    let Some(obj) = json.as_object_mut() else {
+         return Err(bad_request("model call body must be a JSON object"));
+     };
+ 
++    check_forbidden_body_fields(obj)?;
++
+     let requested_model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+-    if !endpoint.allowed_models.is_empty() {
++    let mut rewritten_body = None;
++    if !endpoint.model_aliases.is_empty() {
++        let Some(guest_model) = requested_model.as_deref() else {
++            return Err(bad_request("model call must specify a pinned model"));
++        };
++        let Some(upstream_model) = endpoint.model_aliases.get(guest_model) else {
++            return Err(forbidden(
++                "disallowed_model",
++                "requested model is not an allowed session alias",
++            ));
++        };
++        if !endpoint.allowed_models.is_empty()
++            && !endpoint.allowed_models.iter().any(|a| a == upstream_model)
++        {
++            return Err(forbidden(
++                "disallowed_model",
++                "requested model is not pinned for this session",
++            ));
++        }
++        if upstream_model != guest_model {
++            obj.insert("model".to_owned(), Value::String(upstream_model.clone()));
++            rewritten_body = Some(
++                serde_json::to_vec(&json)
++                    .map_err(|_| bad_request("failed to serialize rewritten model call"))?,
++            );
++        }
++    } else if !endpoint.allowed_models.is_empty() {
+         match requested_model.as_deref() {
+             Some(m) if endpoint.allowed_models.iter().any(|a| a == m) => {}
+             Some(_) => {
+@@ -186,9 +232,10 @@ fn firewall_check(
+         }
+     }
+ 
+-    check_forbidden_body_fields(obj)?;
+-
+-    Ok(requested_model)
++    Ok(CheckedRequest {
++        guest_model: requested_model,
++        rewritten_body,
++    })
+ }
+ 
+ fn check_forbidden_body_fields(obj: &serde_json::Map<String, Value>) -> Result<(), Box<Response>> {
+@@ -295,15 +342,19 @@ async fn forward(State(endpoint): State<Endpoint>, request: Request) -> Response
+         )
+             .into_response();
+     };
+-    let requested_model = match firewall_check(&endpoint, &head.headers, &body_bytes) {
+-        Ok(model) => model,
++    let checked = match firewall_check(&endpoint, &head.headers, &body_bytes) {
++        Ok(res) => res,
+         Err(refusal) => {
+             tracing::warn!(%path, status = refusal.status().as_u16(), "temporal firewall blocked request");
+             return *refusal;
+         }
+     };
++    let forward_body = checked
++        .rewritten_body
++        .unwrap_or_else(|| body_bytes.to_vec());
++    let requested_model = checked.guest_model;
+     let resp = match endpoint
+-        .send(&path, head.method, &head.headers, body_bytes.to_vec())
++        .send(&path, head.method, &head.headers, forward_body)
+         .await
+     {
+         Ok(resp) => resp,
+@@ -332,7 +383,8 @@ async fn forward(State(endpoint): State<Endpoint>, request: Request) -> Response
+         endpoint.as_of_epoch,
+         endpoint.session_key.clone(),
+         requested_model,
+-    );
++    )
++    .with_model_aliases(endpoint.model_aliases.clone());
+     let start = (Some(resp.bytes_stream()), scrub);
+     let scrubbed = stream::unfold(start, |(upstream, mut body)| async move {
+         let mut upstream = upstream?;
+diff --git a/cli/src/session/proxy_tests.rs b/cli/src/session/proxy_tests.rs
+index c86d355..984e3ee 100644
+--- a/cli/src/session/proxy_tests.rs
++++ b/cli/src/session/proxy_tests.rs
+@@ -380,6 +380,65 @@ async fn proxy_refuses_compressed_upstream_and_scrubs_hardened_leaks() {
+     assert_eq!(gzip_resp.status(), StatusCode::BAD_GATEWAY);
+ }
+ 
++#[tokio::test]
++async fn proxy_translates_model_aliases_bidirectionally_and_rejects_raw_probes() {
++    let seen_models = Arc::new(Mutex::new(Vec::<String>::new()));
++    let log = seen_models.clone();
++    let app = Router::new().route(
++        "/v1/messages",
++        post(move |Json(body): Json<Value>| {
++            let log = log.clone();
++            async move {
++                let model = body["model"].as_str().unwrap().to_owned();
++                log.lock().unwrap().push(model.clone());
++                Json(json!({
++                    "id": "msg_1",
++                    "model": format!("{model}-20260929"),
++                    "error": {"message": format!("Model {model} rate-limited until 2026-12-01")}
++                }))
++            }
++        }),
++    );
++    let up = format!("http://{}", spawn(app).await);
++    let aliases = std::collections::BTreeMap::from([(
++        "assistant".to_owned(),
++        "claude-sonnet-5-5".to_owned(),
++    )]);
++    let ep = endpoint(&up)
++        .with_allowed_models(["claude-sonnet-5-5"])
++        .with_model_aliases(aliases);
++    let addr = spawn(router(ep, tools(&up, |_| {}))).await;
++    let client = HttpClient::new();
++
++    // Unaliased raw upstream model probe is rejected with 403 before reaching upstream.
++    let probe = client
++        .post(format!("http://{addr}/v1/messages"))
++        .json(&json!({"model": "claude-sonnet-5-5", "messages": []}))
++        .send()
++        .await
++        .unwrap();
++    assert_eq!(probe.status(), StatusCode::FORBIDDEN);
++    assert!(seen_models.lock().unwrap().is_empty());
++
++    // Guest alias is translated to real model upstream, and response maps back to alias.
++    let resp = client
++        .post(format!("http://{addr}/v1/messages"))
++        .json(&json!({"model": "assistant", "messages": []}))
++        .send()
++        .await
++        .unwrap();
++    assert_eq!(resp.status(), StatusCode::OK);
++    let text = resp.text().await.unwrap();
++    assert_eq!(
++        *seen_models.lock().unwrap(),
++        vec!["claude-sonnet-5-5".to_owned()]
++    );
++    let v: Value = serde_json::from_str(&text).unwrap();
++    assert_eq!(v["model"], "assistant");
++    assert!(!text.contains("claude-sonnet-5-5"), "{text}");
++    assert!(!text.contains("2026-12-01"), "{text}");
++}
++
+ fn from_vars(vars: &[(&str, &str)]) -> Result<Upstream> {
+     Upstream::from_env(|name| {
+         vars.iter()
+diff --git a/cli/src/session/scrub.rs b/cli/src/session/scrub.rs
+index d5dc9d3..8d06f95 100644
+--- a/cli/src/session/scrub.rs
++++ b/cli/src/session/scrub.rs
+@@ -5,6 +5,7 @@
+ //! MongoDB ObjectId, 64-bit Snowflake, `_01...`) in the body scrubbed or pseudonymized to `as_of`,
+ //! while preserving pre-cutoff timestamps and identifiers (`<= as_of`).
+ 
++use std::collections::BTreeMap;
+ use std::fmt::Write as _;
+ use std::hash::{BuildHasher, RandomState};
+ use std::mem;
+@@ -238,6 +239,7 @@ enum StreamKind {
+ pub struct Scrub {
+     as_of_epoch: i64,
+     pinned_model: Option<String>,
++    model_aliases: BTreeMap<String, String>,
+     key: SessionKey,
+     max_pending: usize,
+     kind: StreamKind,
+@@ -254,6 +256,7 @@ impl Scrub {
+         Scrub {
+             as_of_epoch,
+             pinned_model,
++            model_aliases: BTreeMap::new(),
+             key,
+             max_pending: DEFAULT_MAX_PENDING,
+             kind: StreamKind::Unknown,
+@@ -261,6 +264,13 @@ impl Scrub {
+         }
+     }
+ 
++    /// Configures bidirectional model aliases (`guest_alias -> upstream_real_model`) for reverse
++    /// rewriting upstream model names back to guest aliases.
++    pub fn with_model_aliases(mut self, aliases: BTreeMap<String, String>) -> Self {
++        self.model_aliases = aliases;
++        self
++    }
++
+     #[cfg(test)]
+     fn with_max_pending(mut self, max_pending: usize) -> Self {
+         self.max_pending = max_pending.max(512);
+@@ -621,6 +631,22 @@ impl Scrub {
+     }
+ 
+     fn mask_model(&self, model: &str) -> String {
++        if !self.model_aliases.is_empty() {
++            if let Some((alias, _)) = self
++                .model_aliases
++                .iter()
++                .find(|(_, upstream)| upstream.as_str() == model)
++            {
++                return alias.clone();
++            }
++            let stripped = MODEL_SNAPSHOT_RE.replace_all(model, "");
++            if let Some((alias, _)) = self.model_aliases.iter().find(|(_, upstream)| {
++                upstream.as_str() == stripped.as_ref()
++                    || MODEL_SNAPSHOT_RE.replace_all(upstream, "").as_ref() == stripped.as_ref()
++            }) {
++                return alias.clone();
++            }
++        }
+         if let Some(pinned) = &self.pinned_model {
+             return pinned.clone();
+         }
+@@ -837,6 +863,20 @@ impl Scrub {
+                 })
+                 .into_owned();
+         }
++        if !self.model_aliases.is_empty() {
++            let mut pairs: Vec<(&str, &str)> = self
++                .model_aliases
++                .iter()
++                .filter(|(alias, upstream)| !upstream.is_empty() && alias != upstream)
++                .map(|(alias, upstream)| (alias.as_str(), upstream.as_str()))
++                .collect();
++            pairs.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
++            for (alias, upstream) in pairs {
++                if s.contains(upstream) {
++                    s = s.replace(upstream, alias);
++                }
++            }
++        }
+         if err_field && MODEL_SNAPSHOT_RE.is_match(&s) {
+             s = MODEL_SNAPSHOT_RE.replace_all(&s, "-pinned").into_owned();
+         }
+diff --git a/python/sandbox/src/epochal/sandbox/_async.py b/python/sandbox/src/epochal/sandbox/_async.py
+index 61e42cb..ec90a60 100644
+--- a/python/sandbox/src/epochal/sandbox/_async.py
++++ b/python/sandbox/src/epochal/sandbox/_async.py
+@@ -92,16 +92,26 @@ class AsyncSandbox:
+         """``argv``, run without a shell: set it up with ``with_`` calls, then start or collect."""
+         return AsyncCommand(self, argv)
+ 
+-    async def forward(self, port: int, *, to: tuple[str, int]) -> AsyncTunnel:
++    async def forward(
++        self, port: int, *, to: tuple[str, int], strip_date: bool = False
++    ) -> AsyncTunnel:
+         """Serves ``127.0.0.1:<port>`` in the box from here: each connection a box process opens
+-        there is joined to a new connection to ``to`` on this host. Bytes pass through as they
+-        are, so what that server sends, such as a ``Date`` header, reaches the box. Returns once
+-        the relay listens; stop it with :meth:`AsyncTunnel.close`. Raises
+-        :class:`InvalidArgumentError` if the box was not built ``with_relay()``."""
++        there is joined to a new connection to ``to`` on this host. By default bytes pass through
++        as they are; pass ``strip_date=True`` (or use :meth:`forward_http`) to strip HTTP ``Date``
++        response headers automatically. Returns once the relay listens; stop it with
++        :meth:`AsyncTunnel.close`. Raises :class:`InvalidArgumentError` if the box was not built
++        ``with_relay()``."""
+         if c.RELAY_APP not in (app.name for app in self.info.apps):
+             raise InvalidArgumentError("forward needs a box built with_relay()")
+         relay = self.command([c.RELAY, str(port)]).with_timeout(self.info.timeout)
+-        return await serve(await relay.with_open_stdin().start(), to)
++        return await serve(await relay.with_open_stdin().start(), to, strip_date=strip_date)
++
++    async def forward_http(
++        self, port: int, *, to: tuple[str, int], strip_date: bool = True
++    ) -> AsyncTunnel:
++        """HTTP-aware version of :meth:`forward` that strips live ``Date`` response headers from
++        local HTTP/1.x servers by default (closing the host wall-clock ``Date`` leak)."""
++        return await self.forward(port, to=to, strip_date=strip_date)
+ 
+ 
+ class AsyncSandboxBuilder:
+diff --git a/python/sandbox/src/epochal/sandbox/_sync.py b/python/sandbox/src/epochal/sandbox/_sync.py
+index f64c928..0894a57 100644
+--- a/python/sandbox/src/epochal/sandbox/_sync.py
++++ b/python/sandbox/src/epochal/sandbox/_sync.py
+@@ -93,16 +93,22 @@ class Sandbox:
+         """``argv``, run without a shell: set it up with ``with_`` calls, then start or collect."""
+         return Command(self, argv)
+ 
+-    def forward(self, port: int, *, to: tuple[str, int]) -> Tunnel:
++    def forward(self, port: int, *, to: tuple[str, int], strip_date: bool = False) -> Tunnel:
+         """Serves ``127.0.0.1:<port>`` in the box from here: each connection a box process opens
+-        there is joined to a new connection to ``to`` on this host. Bytes pass through as they
+-        are, so what that server sends, such as a ``Date`` header, reaches the box. Returns once
+-        the relay listens; stop it with :meth:`Tunnel.close`. Raises
+-        :class:`InvalidArgumentError` if the box was not built ``with_relay()``."""
++        there is joined to a new connection to ``to`` on this host. By default bytes pass through
++        as they are; pass ``strip_date=True`` (or use :meth:`forward_http`) to strip HTTP ``Date``
++        response headers automatically. Returns once the relay listens; stop it with
++        :meth:`Tunnel.close`. Raises :class:`InvalidArgumentError` if the box was not built
++        ``with_relay()``."""
+         if c.RELAY_APP not in (app.name for app in self.info.apps):
+             raise InvalidArgumentError("forward needs a box built with_relay()")
+         relay = self.command([c.RELAY, str(port)]).with_timeout(self.info.timeout)
+-        return start_tunnel(relay.with_open_stdin().start(), to)
++        return start_tunnel(relay.with_open_stdin().start(), to, strip_date=strip_date)
++
++    def forward_http(self, port: int, *, to: tuple[str, int], strip_date: bool = True) -> Tunnel:
++        """HTTP-aware version of :meth:`forward` that strips live ``Date`` response headers from
++        local HTTP/1.x servers by default (closing the host wall-clock ``Date`` leak)."""
++        return self.forward(port, to=to, strip_date=strip_date)
+ 
+ 
+ class SandboxBuilder:
+diff --git a/python/sandbox/src/epochal/sandbox/_tunnel.py b/python/sandbox/src/epochal/sandbox/_tunnel.py
+index 148d21c..2b95cff 100644
+--- a/python/sandbox/src/epochal/sandbox/_tunnel.py
++++ b/python/sandbox/src/epochal/sandbox/_tunnel.py
+@@ -72,16 +72,19 @@ class AsyncTunnel:
+         await self.close()
+ 
+ 
+-async def serve(relay: Relay, to: tuple[str, int]) -> AsyncTunnel:
++async def serve(relay: Relay, to: tuple[str, int], *, strip_date: bool = False) -> AsyncTunnel:
+     """Serves the relay's connections by joining each to a new TCP connection to ``to``; returns
+-    once the relay listens."""
++    once the relay listens. When ``strip_date`` is true, HTTP/1.x ``Date`` response headers are
++    stripped before bytes reach the sandbox."""
+     try:
+         first = await _listening(relay)
+     except BaseException:
+         with contextlib.suppress(Exception):
+             await asyncio.shield(relay.kill())
+         raise
+-    return AsyncTunnel(relay, asyncio.create_task(_Server(relay, to).run(first)))
++    return AsyncTunnel(
++        relay, asyncio.create_task(_Server(relay, to, strip_date=strip_date).run(first))
++    )
+ 
+ 
+ async def _listening(relay: Relay) -> Chunk:
+@@ -107,10 +110,186 @@ class _Stream:
+     task: asyncio.Task[None] | None = None
+ 
+ 
++class _HttpResponseDateStripper:
++    """Streaming HTTP/1.x response header filter that strips ``Date`` headers while passing
++    non-HTTP traffic and HTTP bodies (``Content-Length``, ``chunked``, or close-delimited) through
++    without buffering payloads."""
++
++    _MAX_HEAD_BYTES = 64 << 10
++
++    def __init__(self) -> None:
++        self._buf = bytearray()
++        self._state = "header"
++        self._remaining = 0
++
++    def feed(self, data: bytes) -> bytes:
++        if not data:
++            return b""
++        if self._state == "passthrough":
++            return data
++        self._buf.extend(data)
++        out = bytearray()
++        while self._buf:
++            if self._state == "passthrough":
++                out.extend(self._buf)
++                self._buf.clear()
++                break
++            if self._state == "header":
++                if len(self._buf) >= 5 and not self._buf.startswith(b"HTTP/"):
++                    out.extend(self._buf)
++                    self._buf.clear()
++                    self._state = "passthrough"
++                    break
++                if (
++                    len(self._buf) < 5
++                    and b"\n" not in self._buf
++                    and not b"HTTP/".startswith(bytes(self._buf))
++                ):
++                    out.extend(self._buf)
++                    self._buf.clear()
++                    self._state = "passthrough"
++                    break
++                sep_len = 4
++                idx = self._buf.find(b"\r\n\r\n")
++                if idx == -1:
++                    idx = self._buf.find(b"\n\n")
++                    sep_len = 2
++                if idx == -1:
++                    if len(self._buf) > self._MAX_HEAD_BYTES:
++                        out.extend(self._buf)
++                        self._buf.clear()
++                        self._state = "passthrough"
++                    break
++                raw_head = bytes(self._buf[:idx])
++                del self._buf[: idx + sep_len]
++                sep = b"\r\n" if sep_len == 4 else b"\n"
++                filtered_head, next_state, remaining = _filter_http_head(raw_head, sep)
++                out.extend(filtered_head)
++                out.extend(sep)
++                out.extend(sep)
++                self._state = next_state
++                self._remaining = remaining
++            elif self._state == "fixed":
++                n = min(len(self._buf), self._remaining)
++                out.extend(self._buf[:n])
++                del self._buf[:n]
++                self._remaining -= n
++                if self._remaining == 0:
++                    self._state = "header"
++            elif self._state == "chunk_size":
++                nl = self._buf.find(b"\n")
++                if nl == -1:
++                    if len(self._buf) > 1024:
++                        out.extend(self._buf)
++                        self._buf.clear()
++                        self._state = "passthrough"
++                    break
++                line = bytes(self._buf[: nl + 1])
++                del self._buf[: nl + 1]
++                out.extend(line)
++                size_part = line.rstrip(b"\r\n").split(b";", 1)[0].strip()
++                try:
++                    chunk_size = int(size_part, 16)
++                except ValueError:
++                    self._state = "passthrough"
++                    continue
++                if chunk_size == 0:
++                    self._state = "chunk_trailers"
++                else:
++                    self._remaining = chunk_size
++                    self._state = "chunk_data"
++            elif self._state == "chunk_data":
++                n = min(len(self._buf), self._remaining)
++                out.extend(self._buf[:n])
++                del self._buf[:n]
++                self._remaining -= n
++                if self._remaining == 0:
++                    self._state = "chunk_crlf"
++            elif self._state == "chunk_crlf":
++                if self._buf.startswith(b"\r\n"):
++                    out.extend(b"\r\n")
++                    del self._buf[:2]
++                    self._state = "chunk_size"
++                elif self._buf.startswith(b"\n"):
++                    out.extend(b"\n")
++                    del self._buf[:1]
++                    self._state = "chunk_size"
++                elif len(self._buf) >= 2:
++                    self._state = "passthrough"
++                else:
++                    break
++            elif self._state == "chunk_trailers":
++                nl = self._buf.find(b"\n")
++                if nl == -1:
++                    if len(self._buf) > self._MAX_HEAD_BYTES:
++                        out.extend(self._buf)
++                        self._buf.clear()
++                        self._state = "passthrough"
++                    break
++                line = bytes(self._buf[: nl + 1])
++                del self._buf[: nl + 1]
++                stripped = line.rstrip(b"\r\n")
++                if not stripped:
++                    out.extend(line)
++                    self._state = "header"
++                elif b":" in stripped and stripped.split(b":", 1)[0].strip().lower() == b"date":
++                    continue
++                else:
++                    out.extend(line)
++        return bytes(out)
++
++    def finish(self) -> bytes:
++        if not self._buf:
++            return b""
++        rest = bytes(self._buf)
++        self._buf.clear()
++        return rest
++
++
++def _filter_http_head(raw_head: bytes, sep: bytes) -> tuple[bytes, str, int]:
++    lines = raw_head.split(sep)
++    status_line = lines[0]
++    status_code = 0
++    parts = status_line.split(None, 2)
++    if len(parts) >= 2 and parts[1].isdigit():
++        status_code = int(parts[1])
++
++    kept: list[bytes] = [status_line]
++    content_length: int | None = None
++    is_chunked = False
++    for line in lines[1:]:
++        if b":" not in line:
++            kept.append(line)
++            continue
++        name, val = line.split(b":", 1)
++        lower_name = name.strip().lower()
++        if lower_name == b"date":
++            continue
++        if lower_name == b"transfer-encoding" and b"chunked" in val.lower():
++            is_chunked = True
++        elif lower_name == b"content-length":
++            try:
++                content_length = int(val.strip())
++            except ValueError:
++                content_length = None
++        kept.append(line)
++
++    if (100 <= status_code < 200) or status_code in (204, 304):
++        return sep.join(kept), "header", 0
++    if is_chunked:
++        return sep.join(kept), "chunk_size", 0
++    if content_length is not None:
++        if content_length <= 0:
++            return sep.join(kept), "header", 0
++        return sep.join(kept), "fixed", content_length
++    return sep.join(kept), "passthrough", 0
++
++
+ class _Server:
+-    def __init__(self, relay: Relay, to: tuple[str, int]) -> None:
++    def __init__(self, relay: Relay, to: tuple[str, int], *, strip_date: bool = False) -> None:
+         self._relay = relay
+         self._to = to
++        self._strip_date = strip_date
+         config = h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+         self._conn = h2.connection.H2Connection(config)
+         self._conn.local_settings = h2.settings.Settings(
+@@ -238,16 +417,24 @@ class _Server:
+             writer.write_eof()
+ 
+     async def _to_box(self, sid: int, reader: asyncio.StreamReader) -> None:
++        stripper = _HttpResponseDateStripper() if self._strip_date else None
+         while data := await reader.read(_READ):
+-            view = memoryview(data)
+-            while view:
+-                n = await self._capacity(sid, len(view))
+-                self._conn.send_data(sid, bytes(view[:n]))
+-                self._dirty.set()
+-                view = view[n:]
++            payload = stripper.feed(data) if stripper is not None else data
++            if payload:
++                await self._send_box_bytes(sid, payload)
++        if stripper is not None and (tail := stripper.finish()):
++            await self._send_box_bytes(sid, tail)
+         self._conn.end_stream(sid)
+         self._dirty.set()
+ 
++    async def _send_box_bytes(self, sid: int, data: bytes) -> None:
++        view = memoryview(data)
++        while view:
++            n = await self._capacity(sid, len(view))
++            self._conn.send_data(sid, bytes(view[:n]))
++            self._dirty.set()
++            view = view[n:]
++
+     async def _capacity(self, sid: int, wanted: int) -> int:
+         """How many bytes stream ``sid`` may send now, waiting for the relay to open its window."""
+         while True:
+@@ -335,7 +522,7 @@ class Tunnel:
+         self.close()
+ 
+ 
+-def start_tunnel(relay: Exec, to: tuple[str, int]) -> Tunnel:
++def start_tunnel(relay: Exec, to: tuple[str, int], *, strip_date: bool = False) -> Tunnel:
+     """Serves the blocking ``relay`` from an event loop on a daemon thread of its own."""
+     loop = asyncio.new_event_loop()
+ 
+@@ -349,7 +536,9 @@ def start_tunnel(relay: Exec, to: tuple[str, int]) -> Tunnel:
+     thread = threading.Thread(target=run, name="epochal-tunnel", daemon=True)
+     thread.start()
+     try:
+-        inner = asyncio.run_coroutine_threadsafe(serve(_ThreadedRelay(relay), to), loop).result()
++        inner = asyncio.run_coroutine_threadsafe(
++            serve(_ThreadedRelay(relay), to, strip_date=strip_date), loop
++        ).result()
+     except BaseException:
+         loop.call_soon_threadsafe(loop.stop)
+         thread.join()
+diff --git a/python/sandbox/tests/test_sandbox.py b/python/sandbox/tests/test_sandbox.py
+index 5b5664a..e571e35 100644
+--- a/python/sandbox/tests/test_sandbox.py
++++ b/python/sandbox/tests/test_sandbox.py
+@@ -514,6 +514,39 @@ def test_forward_needs_the_relay_app(create: Create, echo_server: tuple[str, int
+         box.forward(free_port(), to=echo_server)
+ 
+ 
++def test_forward_http_strips_host_date_header_end_to_end(create: Create) -> None:
++    class DateHandler(http.server.BaseHTTPRequestHandler):
++        def do_GET(self) -> None:
++            body = b'{"ok":true}'
++            self.send_response(200)
++            self.send_header("Content-Type", "application/json")
++            self.send_header("Content-Length", str(len(body)))
++            self.end_headers()
++            self.wfile.write(body)
++
++        def log_message(self, format: str, *args: object) -> None:
++            pass
++
++    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DateHandler)
++    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
++    srv_thread.start()
++    try:
++        host, srv_port = srv.server_address
++        box = create(relay=True)
++        port = free_port()
++        tunnel = box.forward_http(port, to=(str(host), srv_port))
++        try:
++            raw = through(port, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
++            assert b"HTTP/1.0 200 OK" in raw or b"HTTP/1.1 200 OK" in raw
++            assert b"\r\nDate:" not in raw
++            assert b'{"ok":true}' in raw
++        finally:
++            tunnel.close()
++    finally:
++        srv.shutdown()
++        srv.server_close()
++
++
+ def test_the_forward_example_serves_the_box_from_here(
+     fake: FakeSandboxApi, monkeypatch: pytest.MonkeyPatch
+ ) -> None:
+diff --git a/python/sandbox/tests/test_tunnel.py b/python/sandbox/tests/test_tunnel.py
+index 2770483..8aa658f 100644
+--- a/python/sandbox/tests/test_tunnel.py
++++ b/python/sandbox/tests/test_tunnel.py
+@@ -40,3 +40,37 @@ def test_a_frame_taken_for_a_local_write_that_fails_gives_its_window_back() -> N
+     server._drop(1)
+ 
+     assert server._conn.acked == {1: 150}, "the failed frame's and the queued frame's window"
++
++
++def test_http_response_date_stripper_handles_keepalive_chunked_and_passthrough() -> None:
++    resp1 = (
++        b"HTTP/1.1 200 OK\r\n"
++        b"Date: Fri, 11 Dec 2026 07:34:15 GMT\r\n"
++        b"Content-Type: application/json\r\n"
++        b"Content-Length: 11\r\n\r\n"
++        b'{"ok":true}'
++    )
++    resp2 = (
++        b"HTTP/1.1 200 OK\r\n"
++        b"Date: Fri, 11 Dec 2026 07:34:16 GMT\r\n"
++        b"Transfer-Encoding: chunked\r\n\r\n"
++        b"5\r\nhello\r\n0\r\nDate: Fri, 11 Dec 2026 07:34:16 GMT\r\n\r\n"
++    )
++    combined = resp1 + resp2
++
++    # Feed 3 bytes at a time to exercise header/body boundary splits across keep-alive responses.
++    stripper = _tunnel._HttpResponseDateStripper()
++    out = bytearray()
++    for i in range(0, len(combined), 3):
++        out.extend(stripper.feed(combined[i : i + 3]))
++    out.extend(stripper.finish())
++
++    text = out.decode()
++    assert "Date:" not in text
++    assert "2026" not in text
++    assert '{"ok":true}' in text
++    assert "5\r\nhello\r\n0\r\n\r\n" in text
++
++    # Non-HTTP traffic passes through untouched.
++    raw = _tunnel._HttpResponseDateStripper()
++    assert raw.feed(b"echo:hello") + raw.finish() == b"echo:hello"
+-- 
+2.50.1 (Apple Git-155)
+

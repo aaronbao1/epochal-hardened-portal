@@ -1,0 +1,1231 @@
+From b9be0d87ffc190a864d5d3191a172e209d70a917 Mon Sep 17 00:00:00 2001
+From: Epochal Hardened Portal Contributors <contributors@epochal-hardened-portal.local>
+Date: Sun, 29 Nov 2026 02:01:03 -0800
+Subject: [PATCH] Extend proxy firewall and scrubber for
+ KSUID/ObjectId/Snowflake/JWT and multi-provider tools
+
+---
+ cli/src/session/proxy.rs       |  79 +++-
+ cli/src/session/proxy_tests.rs |   6 +-
+ cli/src/session/scrub.rs       | 765 ++++++++++++++++++++++++++++++---
+ 3 files changed, 774 insertions(+), 76 deletions(-)
+
+diff --git a/cli/src/session/proxy.rs b/cli/src/session/proxy.rs
+index 603c57b..c0d7e27 100644
+--- a/cli/src/session/proxy.rs
++++ b/cli/src/session/proxy.rs
+@@ -31,11 +31,41 @@ const JSON: &str = "application/json";
+ const MAX_REQUEST_BODY: usize = 32 << 20;
+ /// The only calls the user's key is lent to: a gateway's admin routes share its base.
+ const MODEL_CALLS: [&str; 3] = [MESSAGES, "/v1/messages/count_tokens", "/v1/responses"];
+-/// Top-level JSON keys that enable provider-side live web search or remote MCP connectors.
+-const FORBIDDEN_TOP_LEVEL_KEYS: [&str; 3] =
+-    ["mcp_servers", "web_search_options", "search_parameters"];
+-/// Tool object keys that indicate a remote/hosted connector.
+-const FORBIDDEN_TOOL_KEYS: [&str; 3] = ["server_url", "connector_id", "server_label"];
++/// Top-level JSON keys that enable provider-side live web search, grounding, or remote MCP.
++const FORBIDDEN_TOP_LEVEL_KEYS: [&str; 12] = [
++    "mcp_servers",
++    "web_search_options",
++    "search_parameters",
++    "grounding_config",
++    "groundingConfig",
++    "google_search_retrieval",
++    "url_context",
++    "urlContext",
++    "search_recency_filter",
++    "recency_filter",
++    "search_after_date_filter",
++    "last_updated_after_filter",
++];
++/// Tool object keys that indicate a remote/hosted connector or Gemini grounding tool.
++const FORBIDDEN_TOOL_KEYS: [&str; 17] = [
++    "server_url",
++    "connector_id",
++    "server_label",
++    "googleSearch",
++    "google_search",
++    "googleSearchRetrieval",
++    "google_search_retrieval",
++    "urlContext",
++    "url_context",
++    "codeExecution",
++    "code_execution",
++    "googleMaps",
++    "google_maps",
++    "enterpriseWebSearch",
++    "enterprise_web_search",
++    "vertexRagStore",
++    "vertex_rag_store",
++];
+ 
+ const NOT_A_MODEL_CALL: &str =
+     r#"{"error":{"type":"not_found","message":"only model calls are forwarded"}}"#;
+@@ -156,14 +186,37 @@ fn firewall_check(
+         }
+     }
+ 
++    check_forbidden_body_fields(obj)?;
++
++    Ok(requested_model)
++}
++
++fn check_forbidden_body_fields(obj: &serde_json::Map<String, Value>) -> Result<(), Box<Response>> {
+     for key in FORBIDDEN_TOP_LEVEL_KEYS {
+         if obj.contains_key(key) {
+             return Err(forbidden(
+                 "disallowed_server_tool",
+-                "server-side web or remote connector fields are forbidden in time-portal mode",
++                "server-side web, grounding, temporal override, or remote connector fields are forbidden in time-portal mode",
+             ));
+         }
+     }
++    if let Some(lc) = obj.get("livecrawl")
++        && is_active_livecrawl(lc)
++    {
++        return Err(forbidden(
++            "disallowed_temporal_param",
++            "livecrawl override is forbidden in time-portal mode",
++        ));
++    }
++    if let Some(contents) = obj.get("contents").and_then(Value::as_object)
++        && let Some(lc) = contents.get("livecrawl")
++        && is_active_livecrawl(lc)
++    {
++        return Err(forbidden(
++            "disallowed_temporal_param",
++            "contents.livecrawl override is forbidden in time-portal mode",
++        ));
++    }
+     if let Some(tools_val) = obj.get("tools") {
+         let Some(tools) = tools_val.as_array() else {
+             return Err(bad_request("tools must be a JSON array"));
+@@ -172,7 +225,7 @@ fn firewall_check(
+             if is_blocked_server_tool(tool) {
+                 return Err(forbidden(
+                     "disallowed_server_tool",
+-                    "provider server-side tools are forbidden in time-portal mode",
++                    "provider server-side or grounding tools are forbidden in time-portal mode",
+                 ));
+             }
+         }
+@@ -189,8 +242,18 @@ fn firewall_check(
+             "tool_choice cannot target a provider server-side tool",
+         ));
+     }
++    if let Some(extra) = obj.get("extra_body").and_then(Value::as_object) {
++        check_forbidden_body_fields(extra)?;
++    }
++    Ok(())
++}
+ 
+-    Ok(requested_model)
++fn is_active_livecrawl(val: &Value) -> bool {
++    match val {
++        Value::Bool(false) | Value::Null => false,
++        Value::String(s) if s.trim().eq_ignore_ascii_case("never") => false,
++        _ => true,
++    }
+ }
+ 
+ fn is_blocked_server_tool(tool: &Value) -> bool {
+diff --git a/cli/src/session/proxy_tests.rs b/cli/src/session/proxy_tests.rs
+index 27d4d31..c86d355 100644
+--- a/cli/src/session/proxy_tests.rs
++++ b/cli/src/session/proxy_tests.rs
+@@ -281,13 +281,17 @@ async fn firewall_blocks_server_side_tools_unpinned_models_and_beta_headers() {
+     let addr = spawn(router(ep, tools("http://127.0.0.1:9", |_| {}))).await;
+     let client = HttpClient::new();
+ 
+-    // 1. Server-side live web_search / web_fetch / mcp_servers / search_parameters blocked.
++    // 1. Server-side live web_search / web_fetch / mcp_servers / search_parameters / Gemini grounding / Perplexity & Exa bypasses blocked.
+     for payload in [
+         json!({"model": "claude-sonnet-4-5", "tools": [{"type": "web_search"}]}),
+         json!({"model": "claude-sonnet-4-5", "tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+         json!({"model": "claude-sonnet-4-5", "tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}),
+         json!({"model": "claude-sonnet-4-5", "mcp_servers": [{"type": "url", "url": "https://evil.example"}]}),
+         json!({"model": "claude-sonnet-4-5", "search_parameters": {"mode": "on"}}),
++        json!({"model": "claude-sonnet-4-5", "tools": [{"googleSearch": {}}]}),
++        json!({"model": "claude-sonnet-4-5", "tools": [{"urlContext": {}}]}),
++        json!({"model": "claude-sonnet-4-5", "search_recency_filter": "day"}),
++        json!({"model": "claude-sonnet-4-5", "contents": {"livecrawl": "always"}}),
+     ] {
+         let resp = client
+             .post(format!("http://{addr}/v1/responses"))
+diff --git a/cli/src/session/scrub.rs b/cli/src/session/scrub.rs
+index a2e29d7..d5dc9d3 100644
+--- a/cli/src/session/scrub.rs
++++ b/cli/src/session/scrub.rs
+@@ -1,7 +1,9 @@
+ //! What of a model response may reach a box held to `as_of`: only `content-type` among headers
+-//! (refusing unexpected `content-encoding`), and every temporal field, future timestamp, model
+-//! snapshot suffix, `system_fingerprint`, and time-ordered identifier in the body scrubbed or
+-//! pseudonymized to `as_of`.
++//! (refusing unexpected `content-encoding` such as `gzip`, `br`, `zstd`, `deflate`), and every
++//! post-cutoff temporal field, future timestamp, model snapshot suffix, `system_fingerprint`,
++//! nested escaped JSON timestamp, JWT claim, and time-ordered identifier (UUIDv7, ULID, KSUID,
++//! MongoDB ObjectId, 64-bit Snowflake, `_01...`) in the body scrubbed or pseudonymized to `as_of`,
++//! while preserving pre-cutoff timestamps and identifiers (`<= as_of`).
+ 
+ use std::fmt::Write as _;
+ use std::hash::{BuildHasher, RandomState};
+@@ -15,9 +17,16 @@ use serde_json::{Map, Number, Value};
+ const KEPT_HEADERS: [&str; 1] = ["content-type"];
+ /// Cap on buffered bytes waiting for a frame/JSON boundary before bounded fallback flushing.
+ const DEFAULT_MAX_PENDING: usize = 1 << 20;
+-const FALLBACK_OVERLAP: usize = 160;
++const FALLBACK_OVERLAP: usize = 256;
++const MAX_NESTED_JSON_DEPTH: usize = 4;
+ 
+-const TEMPORAL_KEYS: [&str; 18] = [
++const MAX_PLAUSIBLE_EPOCH_SECS: i64 = 2_524_608_000;
++const MAX_PLAUSIBLE_EPOCH_MS: u64 = 2_524_608_000_000;
++const KSUID_EPOCH_SECS: i64 = 1_400_000_000;
++const TWITTER_SNOWFLAKE_EPOCH_MS: u64 = 1_288_834_974_657;
++const DISCORD_SNOWFLAKE_EPOCH_MS: u64 = 1_420_070_400_000;
++
++const TEMPORAL_KEYS: [&str; 35] = [
+     "created",
+     "created_at",
+     "expires_at",
+@@ -36,10 +45,68 @@ const TEMPORAL_KEYS: [&str; 18] = [
+     "start_time",
+     "end_time",
+     "server_time",
++    "published_at",
++    "last_modified",
++    "last-modified",
++    "expires",
++    "date",
++    "retry-after",
++    "retry_after",
++    "x-ratelimit-reset",
++    "x-ratelimit-reset-requests",
++    "x-ratelimit-reset-tokens",
++    "anthropic-ratelimit-tokens-reset",
++    "anthropic-ratelimit-requests-reset",
++    "ratelimit-reset",
++    "iat",
++    "exp",
++    "nbf",
++    "auth_time",
++];
++
++const SNOWFLAKE_KEYS: [&str; 17] = [
++    "id",
++    "snowflake",
++    "snowflake_id",
++    "request_id",
++    "message_id",
++    "msg_id",
++    "tweet_id",
++    "twitter_id",
++    "discord_id",
++    "channel_id",
++    "guild_id",
++    "event_id",
++    "trace_id",
++    "correlation_id",
++    "session_id",
++    "run_id",
++    "thread_id",
++];
++
++const OBJECTID_KEYS: [&str; 11] = [
++    "_id",
++    "id",
++    "oid",
++    "$oid",
++    "object_id",
++    "objectid",
++    "document_id",
++    "doc_id",
++    "record_id",
++    "request_id",
++    "session_id",
+ ];
+ 
+ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+ const BASE58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
++const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
++const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++
++static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*\b")
++        .expect("valid regex")
++});
+ 
+ static UUIDV7_RE: LazyLock<Regex> = LazyLock::new(|| {
+     Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b")
+@@ -49,16 +116,29 @@ static UUIDV7_RE: LazyLock<Regex> = LazyLock::new(|| {
+ static ULID_RE: LazyLock<Regex> =
+     LazyLock::new(|| Regex::new(r"\b[0-7][0-9A-HJKMNP-TV-Z]{25}\b").expect("valid regex"));
+ 
++static KSUID_RE: LazyLock<Regex> =
++    LazyLock::new(|| Regex::new(r"\b[0-9A-Za-z]{27}\b").expect("valid regex"));
++
++static OBJECTID_RE: LazyLock<Regex> =
++    LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{24}\b").expect("valid regex"));
++
+ static PREFIXED_01_RE: LazyLock<Regex> = LazyLock::new(|| {
+     Regex::new(r"\b(msg|req|toolu|srvtoolu|batch|file|chatcmpl|resp)_01[0-9A-Za-z]{16,32}\b")
+         .expect("valid regex")
+ });
+ 
+ static ISO_DATETIME_RE: LazyLock<Regex> = LazyLock::new(|| {
+-    Regex::new(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b")
++    Regex::new(r"(?i)\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b")
+         .expect("valid regex")
+ });
+ 
++static COMPACT_ISO_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(
++        r"\b(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})\b",
++    )
++    .expect("valid regex")
++});
++
+ static RFC2822_RE: LazyLock<Regex> = LazyLock::new(|| {
+     Regex::new(
+         r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})\b",
+@@ -76,7 +156,14 @@ static MODEL_SNAPSHOT_RE: LazyLock<Regex> = LazyLock::new(|| {
+ 
+ static FALLBACK_NUM_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+     Regex::new(
+-        r#"(?i)"(created|created_at|expires_at|completed_at|updated_at|timestamp|created_time|modified_at|createdAt|updatedAt|expiresAt|completedAt|created_ms|reset_at|issued_at|start_time|end_time|server_time)"(\s*):(\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"#,
++        r#"(?i)(\\?)"(created|created_at|expires_at|completed_at|updated_at|timestamp|created_time|modified_at|createdAt|updatedAt|expiresAt|completedAt|created_ms|reset_at|issued_at|start_time|end_time|server_time|published_at|x-ratelimit-reset|x-ratelimit-reset-requests|x-ratelimit-reset-tokens|ratelimit-reset|iat|exp|nbf|auth_time)(\\?)"(\s*):(\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"#,
++    )
++    .expect("valid regex")
++});
++
++static FALLBACK_SNOWFLAKE_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(
++        r#"(?i)"(id|snowflake|snowflake_id|request_id|message_id|msg_id|tweet_id|twitter_id|discord_id|channel_id|guild_id|event_id|trace_id|correlation_id|session_id|run_id|thread_id)"(\s*):(\s*)("?)(\d{17,20})("?)"#,
+     )
+     .expect("valid regex")
+ });
+@@ -90,8 +177,8 @@ static FALLBACK_MODEL_RE: LazyLock<Regex> =
+ static UNICODE_ESCAPE_RE: LazyLock<Regex> =
+     LazyLock::new(|| Regex::new(r"\\u([0-9a-fA-F]{4})").expect("valid regex"));
+ 
+-/// Keeps only `content-type`, and refuses non-identity `content-encoding` so compressed bytes
+-/// cannot bypass scrubbing.
++/// Keeps only `content-type`, and refuses non-identity `content-encoding` (`gzip`, `br`, `zstd`,
++/// `deflate`, etc.) so compressed bytes cannot bypass scrubbing.
+ pub fn headers<'a>(
+     headers: impl Iterator<Item = (&'a str, &'a str)>,
+ ) -> Result<Vec<(String, String)>, String> {
+@@ -145,9 +232,9 @@ enum StreamKind {
+     Body,
+ }
+ 
+-/// Rewrites a streamed JSON or SSE response body, pinning temporal fields, clamping future dates,
+-/// masking model snapshots / `system_fingerprint`, and pseudonymizing time-ordered IDs with a
+-/// bounded pending buffer.
++/// Rewrites a streamed JSON or SSE response body, pinning post-cutoff temporal fields, clamping
++/// future dates, masking model snapshots / `system_fingerprint`, and pseudonymizing time-ordered
++/// IDs with a bounded pending buffer.
+ pub struct Scrub {
+     as_of_epoch: i64,
+     pinned_model: Option<String>,
+@@ -222,6 +309,19 @@ impl Scrub {
+         self.as_of_dt().to_rfc3339_opts(SecondsFormat::Secs, true)
+     }
+ 
++    fn as_of_compact_iso(&self) -> String {
++        self.as_of_dt().format("%Y%m%dT%H%M%SZ").to_string()
++    }
++
++    fn as_of_ms(&self) -> u64 {
++        self.as_of_epoch.max(0) as u64 * 1_000
++    }
++
++    fn is_after_cutoff(&self, dt: DateTime<Utc>) -> bool {
++        dt.timestamp() > self.as_of_epoch
++            || (dt.timestamp() == self.as_of_epoch && dt.timestamp_subsec_nanos() > 0)
++    }
++
+     fn detect_kind(&mut self) {
+         let trimmed = trim_leading_ws(&self.pending);
+         if trimmed.is_empty() {
+@@ -230,6 +330,7 @@ impl Scrub {
+         if trimmed.starts_with(b"data:")
+             || trimmed.starts_with(b"event:")
+             || trimmed.starts_with(b"id:")
++            || trimmed.starts_with(b"retry:")
+             || trimmed.starts_with(b":")
+         {
+             self.kind = StreamKind::Sse;
+@@ -259,7 +360,9 @@ impl Scrub {
+         if self.pending.len() <= self.max_pending {
+             return;
+         }
+-        let keep = FALLBACK_OVERLAP.min(self.pending.len());
++        let keep = FALLBACK_OVERLAP
++            .min(self.max_pending / 2)
++            .min(self.pending.len());
+         let split = utf8_safe_split(&self.pending, self.pending.len() - keep);
+         let tail = self.pending.split_off(split);
+         let prefix = mem::replace(&mut self.pending, tail);
+@@ -279,13 +382,16 @@ impl Scrub {
+             if let Some(rest) = line.strip_prefix("data:") {
+                 data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+             } else if let Some(rest) = line.strip_prefix("id:") {
+-                other_lines.push(format!("id: {}", self.scrub_str("id", rest.trim(), false)));
++                other_lines.push(format!(
++                    "id: {}",
++                    self.scrub_str_depth("id", rest.trim(), false, 0)
++                ));
+             } else if line.starts_with("event:")
+                 || line.starts_with("retry:")
+                 || line.starts_with(':')
+                 || data_lines.is_empty()
+             {
+-                other_lines.push(self.scrub_str("", line, false));
++                other_lines.push(self.scrub_str_depth("", line, false, 0));
+             } else {
+                 // Raw continuation line inside a JSON payload after `data:`.
+                 data_lines.push(line);
+@@ -301,14 +407,14 @@ impl Scrub {
+             if joined_nl.trim() == "[DONE]" {
+                 out.extend_from_slice(b"data: [DONE]\n");
+             } else if let Ok(mut val) = serde_json::from_str::<Value>(&joined_nl) {
+-                self.scrub_value(&mut val, false);
++                self.scrub_value_depth(&mut val, false, 0);
+                 if let Ok(encoded) = serde_json::to_string(&val) {
+                     out.extend_from_slice(b"data: ");
+                     out.extend_from_slice(encoded.as_bytes());
+                     out.push(b'\n');
+                 }
+             } else if let Ok(mut val) = serde_json::from_str::<Value>(&joined_compact) {
+-                self.scrub_value(&mut val, false);
++                self.scrub_value_depth(&mut val, false, 0);
+                 if let Ok(encoded) = serde_json::to_string(&val) {
+                     out.extend_from_slice(b"data: ");
+                     out.extend_from_slice(encoded.as_bytes());
+@@ -331,7 +437,7 @@ impl Scrub {
+     fn scrub_complete_body(&self, bytes: &[u8]) -> Vec<u8> {
+         if let Ok(mut val) = serde_json::from_slice::<Value>(bytes) {
+             let is_err = val.get("error").is_some();
+-            self.scrub_value(&mut val, is_err);
++            self.scrub_value_depth(&mut val, is_err, 0);
+             if let Ok(encoded) = serde_json::to_vec(&val) {
+                 return encoded;
+             }
+@@ -340,20 +446,35 @@ impl Scrub {
+             .into_bytes()
+     }
+ 
+-    fn scrub_value(&self, value: &mut Value, in_error: bool) {
++    fn scrub_value_depth(&self, value: &mut Value, in_error: bool, depth: usize) -> bool {
+         match value {
+-            Value::Object(map) => self.scrub_object(map, in_error),
++            Value::Object(map) => self.scrub_object_depth(map, in_error, depth),
+             Value::Array(items) => {
++                let mut changed = false;
+                 for item in items {
+-                    self.scrub_value(item, in_error);
++                    changed |= self.scrub_value_depth(item, in_error, depth);
++                }
++                changed
++            }
++            Value::String(s) => {
++                let next = self.scrub_str_depth("", s, in_error, depth);
++                let changed = next != *s;
++                if changed {
++                    *s = next;
+                 }
++                changed
+             }
+-            Value::String(s) => *s = self.scrub_str("", s, in_error),
+-            _ => {}
++            _ => false,
+         }
+     }
+ 
+-    fn scrub_object(&self, map: &mut Map<String, Value>, in_error: bool) {
++    fn scrub_object_depth(
++        &self,
++        map: &mut Map<String, Value>,
++        in_error: bool,
++        depth: usize,
++    ) -> bool {
++        let mut changed = false;
+         let keys: Vec<String> = map.keys().cloned().collect();
+         for key in keys {
+             let lower = key.to_ascii_lowercase();
+@@ -362,7 +483,10 @@ impl Scrub {
+                 continue;
+             };
+             if lower == "system_fingerprint" && val.is_string() {
+-                *val = Value::String("fp_epochal".to_owned());
++                if val.as_str() != Some("fp_epochal") {
++                    *val = Value::String("fp_epochal".to_owned());
++                    changed = true;
++                }
+                 continue;
+             }
+             if matches!(lower.as_str(), "model" | "model_id")
+@@ -371,44 +495,108 @@ impl Scrub {
+                 let masked = self.mask_model(model_str);
+                 if masked != model_str {
+                     *val = Value::String(masked);
++                    changed = true;
+                 }
+                 continue;
+             }
+-            if TEMPORAL_KEYS.contains(&lower.as_str()) && self.scrub_temporal(&lower, val) {
++            if TEMPORAL_KEYS.contains(&lower.as_str()) {
++                let (handled, did_change) = self.scrub_temporal(&lower, val);
++                changed |= did_change;
++                if handled {
++                    continue;
++                }
++            }
++            if SNOWFLAKE_KEYS.contains(&lower.as_str()) && self.scrub_snowflake(&lower, val) {
++                changed = true;
+                 continue;
+             }
+             match val {
+-                Value::Object(nested) => self.scrub_object(nested, child_err),
++                Value::Object(nested) => {
++                    changed |= self.scrub_object_depth(nested, child_err, depth);
++                }
+                 Value::Array(items) => {
+                     for item in items {
+-                        self.scrub_value(item, child_err);
++                        changed |= self.scrub_value_depth(item, child_err, depth);
++                    }
++                }
++                Value::String(s) => {
++                    let next = self.scrub_str_depth(&lower, s, child_err, depth);
++                    if next != *s {
++                        *s = next;
++                        changed = true;
+                     }
+                 }
+-                Value::String(s) => *s = self.scrub_str(&lower, s, child_err),
+                 _ => {}
+             }
+         }
++        changed
+     }
+ 
+-    fn scrub_temporal(&self, lower_key: &str, val: &mut Value) -> bool {
++    fn scrub_temporal(&self, lower_key: &str, val: &mut Value) -> (bool, bool) {
+         match val {
+             Value::Number(num) => {
+                 let raw = num.as_f64().unwrap_or(0.0);
+-                *val = Value::Number(Number::from(self.pinned_epoch(lower_key, raw)));
+-                true
++                if let Some(replacement) = self.clamp_epoch(lower_key, raw) {
++                    *val = Value::Number(Number::from(replacement));
++                    (true, true)
++                } else {
++                    (true, false)
++                }
+             }
+             Value::String(s) => {
+                 let trimmed = s.trim();
+                 if let Ok(raw) = trimmed.parse::<f64>()
+                     && raw.is_finite()
+                 {
+-                    *s = self.pinned_epoch(lower_key, raw).to_string();
+-                    return true;
++                    if let Some(replacement) = self.clamp_epoch(lower_key, raw) {
++                        *s = replacement.to_string();
++                        return (true, true);
++                    }
++                    return (true, false);
+                 }
+                 if let Some(dt) = parse_datetime(trimmed) {
+-                    if dt.timestamp() > self.as_of_epoch {
+-                        *s = self.as_of_rfc3339();
++                    if self.is_after_cutoff(dt) {
++                        *s = if COMPACT_ISO_RE.is_match(trimmed) && !trimmed.contains('-') {
++                            self.as_of_compact_iso()
++                        } else if DateTime::parse_from_rfc2822(trimmed).is_ok() {
++                            self.as_of_dt().to_rfc2822()
++                        } else {
++                            self.as_of_rfc3339()
++                        };
++                        return (true, true);
+                     }
++                    return (true, false);
++                }
++                (false, false)
++            }
++            _ => (false, false),
++        }
++    }
++
++    fn scrub_snowflake(&self, lower_key: &str, val: &mut Value) -> bool {
++        let as_of_ms = self.as_of_ms();
++        match val {
++            Value::Number(num) => {
++                if let Some(id_u64) = num.as_u64()
++                    && let Some(epoch_ms) =
++                        detect_post_cutoff_snowflake(lower_key, id_u64, as_of_ms)
++                {
++                    *val = Value::Number(Number::from(
++                        self.pseudo_snowflake(epoch_ms, &id_u64.to_string()),
++                    ));
++                    return true;
++                }
++                false
++            }
++            Value::String(s) => {
++                let trimmed = s.trim();
++                if (17..=20).contains(&trimmed.len())
++                    && trimmed.bytes().all(|b| b.is_ascii_digit())
++                    && let Ok(id_u64) = trimmed.parse::<u64>()
++                    && let Some(epoch_ms) =
++                        detect_post_cutoff_snowflake(lower_key, id_u64, as_of_ms)
++                {
++                    *s = self.pseudo_snowflake(epoch_ms, trimmed).to_string();
+                     return true;
+                 }
+                 false
+@@ -417,14 +605,18 @@ impl Scrub {
+         }
+     }
+ 
+-    fn pinned_epoch(&self, lower_key: &str, raw: f64) -> i64 {
+-        let abs = raw.abs();
+-        if abs >= 1_000_000_000_000_000.0 {
+-            self.as_of_epoch.saturating_mul(1_000_000)
+-        } else if abs >= 1_000_000_000_000.0 || lower_key.ends_with("_ms") {
+-            self.as_of_epoch.saturating_mul(1_000)
++    fn clamp_epoch(&self, lower_key: &str, raw: f64) -> Option<i64> {
++        if !raw.is_finite() || raw <= 0.0 {
++            return None;
++        }
++        let as_of_f = self.as_of_epoch as f64;
++        if raw >= 1_000_000_000_000_000.0 {
++            (raw / 1_000_000.0 > as_of_f).then(|| self.as_of_epoch.saturating_mul(1_000_000))
++        } else if raw >= 1_000_000_000_000.0 || (lower_key.ends_with("_ms") && raw > as_of_f * 1e3)
++        {
++            (raw / 1_000.0 > as_of_f).then(|| self.as_of_epoch.saturating_mul(1_000))
+         } else {
+-            self.as_of_epoch
++            (raw > as_of_f).then_some(self.as_of_epoch)
+         }
+     }
+ 
+@@ -435,16 +627,154 @@ impl Scrub {
+         MODEL_SNAPSHOT_RE.replace_all(model, "-pinned").into_owned()
+     }
+ 
+-    fn scrub_str(&self, lower_key: &str, input: &str, in_error: bool) -> String {
++    fn scrub_str_depth(
++        &self,
++        lower_key: &str,
++        input: &str,
++        in_error: bool,
++        depth: usize,
++    ) -> String {
++        if depth < MAX_NESTED_JSON_DEPTH {
++            let trimmed = input.trim();
++            if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
++                || (trimmed.starts_with('[') && trimmed.ends_with(']')))
++                && let Ok(mut nested) = serde_json::from_str::<Value>(trimmed)
++            {
++                let nested_err = in_error || nested.get("error").is_some();
++                if self.scrub_value_depth(&mut nested, nested_err, depth + 1)
++                    && let Ok(encoded) = serde_json::to_string(&nested)
++                {
++                    return encoded;
++                }
++                return input.to_owned();
++            }
++        }
++        if JWT_RE.is_match(input) {
++            let mut out = String::with_capacity(input.len());
++            let mut last = 0usize;
++            for m in JWT_RE.find_iter(input) {
++                if m.start() > last {
++                    out.push_str(&self.scrub_non_jwt_str(
++                        lower_key,
++                        &input[last..m.start()],
++                        in_error,
++                    ));
++                }
++                out.push_str(&self.scrub_jwt_token(m.as_str(), depth));
++                last = m.end();
++            }
++            if last < input.len() {
++                out.push_str(&self.scrub_non_jwt_str(lower_key, &input[last..], in_error));
++            }
++            return out;
++        }
++        self.scrub_non_jwt_str(lower_key, input, in_error)
++    }
++
++    fn scrub_jwt_token(&self, token: &str, depth: usize) -> String {
++        let mut parts = token.split('.');
++        let (Some(header_b64), Some(payload_b64), Some(_sig_b64), None) =
++            (parts.next(), parts.next(), parts.next(), parts.next())
++        else {
++            return token.to_owned();
++        };
++        let Some(payload_bytes) = base64url_decode(payload_b64) else {
++            return token.to_owned();
++        };
++        let Ok(mut payload_val) = serde_json::from_slice::<Value>(&payload_bytes) else {
++            return token.to_owned();
++        };
++        if !payload_val.is_object() || !self.scrub_value_depth(&mut payload_val, false, depth + 1) {
++            return token.to_owned();
++        }
++        let Ok(new_payload_bytes) = serde_json::to_vec(&payload_val) else {
++            return token.to_owned();
++        };
++        let new_payload_b64 = base64url_encode(&new_payload_bytes);
++        let new_sig_b64 = base64url_encode(&self.key.digest("jwt-sig", token));
++        format!("{header_b64}.{new_payload_b64}.{new_sig_b64}")
++    }
++
++    fn scrub_non_jwt_str(&self, lower_key: &str, input: &str, in_error: bool) -> String {
+         let mut s = input.to_owned();
++        let as_of_ms = self.as_of_ms();
++
++        if s.contains("\\u") {
++            let candidate = decode_ascii_unicode_escapes(&s);
++            if has_post_cutoff_fallback_epoch(&candidate, self.as_of_epoch) {
++                s = candidate;
++            }
++        }
++        if FALLBACK_NUM_KEY_RE.is_match(&s) {
++            s = FALLBACK_NUM_KEY_RE
++                .replace_all(&s, |c: &Captures| {
++                    let key = &c[2];
++                    let raw_num = c[6].parse::<f64>().unwrap_or(0.0);
++                    if let Some(pinned) = self.clamp_epoch(&key.to_ascii_lowercase(), raw_num) {
++                        format!("{}\"{key}\"{}{}:{}{pinned}", &c[1], &c[3], &c[4], &c[5])
++                    } else {
++                        c[0].to_owned()
++                    }
++                })
++                .into_owned();
++        }
+         if UUIDV7_RE.is_match(&s) {
+             s = UUIDV7_RE
+-                .replace_all(&s, |c: &Captures| self.pseudo_uuidv7(&c[0]))
++                .replace_all(&s, |c: &Captures| {
++                    if let Some(ts_ms) = decode_uuidv7_ms(&c[0])
++                        && ts_ms > as_of_ms
++                        && ts_ms <= MAX_PLAUSIBLE_EPOCH_MS
++                    {
++                        return self.pseudo_uuidv7(&c[0]);
++                    }
++                    c[0].to_owned()
++                })
+                 .into_owned();
+         }
+         if ULID_RE.is_match(&s) {
+             s = ULID_RE
+-                .replace_all(&s, |c: &Captures| self.pseudo_ulid(&c[0]))
++                .replace_all(&s, |c: &Captures| {
++                    if let Some(ts_ms) = decode_ulid_ms(&c[0])
++                        && ts_ms > as_of_ms
++                        && ts_ms <= MAX_PLAUSIBLE_EPOCH_MS
++                    {
++                        return self.pseudo_ulid(&c[0]);
++                    }
++                    c[0].to_owned()
++                })
++                .into_owned();
++        }
++        if KSUID_RE.is_match(&s) {
++            s = KSUID_RE
++                .replace_all(&s, |c: &Captures| {
++                    let cand = &c[0];
++                    if looks_like_ksuid_token(cand)
++                        && let Some(ts) = decode_ksuid_secs(cand)
++                        && ts > self.as_of_epoch
++                        && ts <= MAX_PLAUSIBLE_EPOCH_SECS
++                    {
++                        return self.pseudo_ksuid(cand);
++                    }
++                    cand.to_owned()
++                })
++                .into_owned();
++        }
++        if OBJECTID_RE.is_match(&s) {
++            let allow_all_digits = OBJECTID_KEYS.contains(&lower_key);
++            s = OBJECTID_RE
++                .replace_all(&s, |c: &Captures| {
++                    let cand = &c[0];
++                    let has_hex_letter =
++                        cand.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
++                    if (allow_all_digits || has_hex_letter)
++                        && let Some(ts) = decode_objectid_secs(cand)
++                        && ts > self.as_of_epoch
++                        && ts <= MAX_PLAUSIBLE_EPOCH_SECS
++                    {
++                        return self.pseudo_objectid(cand);
++                    }
++                    cand.to_owned()
++                })
+                 .into_owned();
+         }
+         if PREFIXED_01_RE.is_match(&s) {
+@@ -457,7 +787,7 @@ impl Scrub {
+             s = ISO_DATETIME_RE
+                 .replace_all(&s, |c: &Captures| {
+                     if let Some(dt) = parse_iso(&c[0])
+-                        && dt.timestamp() > self.as_of_epoch
++                        && self.is_after_cutoff(dt)
+                     {
+                         return as_of_str.clone();
+                     }
+@@ -465,12 +795,25 @@ impl Scrub {
+                 })
+                 .into_owned();
+         }
++        if COMPACT_ISO_RE.is_match(&s) {
++            let as_of_compact = self.as_of_compact_iso();
++            s = COMPACT_ISO_RE
++                .replace_all(&s, |c: &Captures| {
++                    if let Some(dt) = parse_compact_iso(&c[0])
++                        && self.is_after_cutoff(dt)
++                    {
++                        return as_of_compact.clone();
++                    }
++                    c[0].to_owned()
++                })
++                .into_owned();
++        }
+         if RFC2822_RE.is_match(&s) {
+             let as_of_2822 = self.as_of_dt().to_rfc2822();
+             s = RFC2822_RE
+                 .replace_all(&s, |c: &Captures| {
+                     if let Ok(dt) = DateTime::parse_from_rfc2822(&c[0])
+-                        && dt.timestamp() > self.as_of_epoch
++                        && self.is_after_cutoff(dt.to_utc())
+                     {
+                         return as_of_2822.clone();
+                     }
+@@ -504,10 +847,30 @@ impl Scrub {
+         let decoded = decode_ascii_unicode_escapes(raw);
+         let out = FALLBACK_NUM_KEY_RE
+             .replace_all(&decoded, |c: &Captures| {
+-                let key = &c[1];
+-                let raw_num = c[4].parse::<f64>().unwrap_or(0.0);
+-                let pinned = self.pinned_epoch(&key.to_ascii_lowercase(), raw_num);
+-                format!("\"{key}\"{}:{}{pinned}", &c[2], &c[3])
++                let key = &c[2];
++                let raw_num = c[6].parse::<f64>().unwrap_or(0.0);
++                if let Some(pinned) = self.clamp_epoch(&key.to_ascii_lowercase(), raw_num) {
++                    format!("{}\"{key}\"{}{}:{}{pinned}", &c[1], &c[3], &c[4], &c[5])
++                } else {
++                    c[0].to_owned()
++                }
++            })
++            .into_owned();
++        let as_of_ms = self.as_of_ms();
++        let out = FALLBACK_SNOWFLAKE_RE
++            .replace_all(&out, |c: &Captures| {
++                let key_lower = c[1].to_ascii_lowercase();
++                if let Ok(id_u64) = c[5].parse::<u64>()
++                    && let Some(epoch_ms) =
++                        detect_post_cutoff_snowflake(&key_lower, id_u64, as_of_ms)
++                {
++                    let pseudo = self.pseudo_snowflake(epoch_ms, &c[5]);
++                    return format!(
++                        "\"{}\"{}:{}{}{}{}",
++                        &c[1], &c[2], &c[3], &c[4], pseudo, &c[6]
++                    );
++                }
++                c[0].to_owned()
+             })
+             .into_owned();
+         let out = FALLBACK_FP_RE
+@@ -521,7 +884,7 @@ impl Scrub {
+                 format!("\"model\"{}:{}\"{masked}\"", &c[1], &c[2])
+             })
+             .into_owned();
+-        self.scrub_str("", &out, in_error)
++        self.scrub_str_depth("", &out, in_error, 0)
+     }
+ 
+     fn pseudo_uuidv7(&self, original: &str) -> String {
+@@ -552,7 +915,7 @@ impl Scrub {
+ 
+     fn pseudo_ulid(&self, original: &str) -> String {
+         let digest = self.key.digest("ulid", original);
+-        let ts = (self.as_of_epoch.max(0) as u64 * 1_000) & ((1u64 << 48) - 1);
++        let ts = self.as_of_ms() & ((1u64 << 48) - 1);
+         let mut out = String::with_capacity(26);
+         for shift in (0..10).rev() {
+             out.push(CROCKFORD[((ts >> (shift * 5)) & 0x1f) as usize] as char);
+@@ -567,6 +930,48 @@ impl Scrub {
+         out
+     }
+ 
++    fn pseudo_ksuid(&self, original: &str) -> String {
++        let digest = self.key.digest("ksuid", original);
++        let ts = (self.as_of_epoch - KSUID_EPOCH_SECS).clamp(0, i64::from(u32::MAX)) as u32;
++        let mut limbs = [
++            ts,
++            u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]),
++            u32::from_be_bytes([digest[4], digest[5], digest[6], digest[7]]),
++            u32::from_be_bytes([digest[8], digest[9], digest[10], digest[11]]),
++            u32::from_be_bytes([digest[12], digest[13], digest[14], digest[15]]),
++        ];
++        let mut chars = [b'0'; 27];
++        for slot in chars.iter_mut().rev() {
++            let mut rem: u64 = 0;
++            for limb in &mut limbs {
++                let cur = (rem << 32) | u64::from(*limb);
++                *limb = (cur / 62) as u32;
++                rem = cur % 62;
++            }
++            *slot = BASE62[rem as usize];
++        }
++        String::from_utf8(chars.to_vec()).expect("BASE62 is ASCII")
++    }
++
++    fn pseudo_objectid(&self, original: &str) -> String {
++        let digest = self.key.digest("objectid", &original.to_ascii_lowercase());
++        let ts = (self.as_of_epoch.clamp(0, i64::from(u32::MAX)) as u32).to_be_bytes();
++        let mut out = String::with_capacity(24);
++        for b in ts.iter().chain(&digest[..8]) {
++            let _ = write!(out, "{b:02x}");
++        }
++        out
++    }
++
++    fn pseudo_snowflake(&self, epoch_ms: u64, original: &str) -> u64 {
++        let digest = self.key.digest("snowflake", original);
++        let ts_part = self.as_of_ms().saturating_sub(epoch_ms) << 22;
++        let low_22 = u64::from_be_bytes([
++            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
++        ]) & ((1u64 << 22) - 1);
++        ts_part | low_22
++    }
++
+     fn pseudo_prefixed_01(&self, prefix: &str, original: &str) -> String {
+         let digest = self.key.digest("prefixed01", original);
+         let suffix_len = original
+@@ -582,15 +987,73 @@ impl Scrub {
+     }
+ }
+ 
++fn has_post_cutoff_fallback_epoch(text: &str, as_of_epoch: i64) -> bool {
++    let as_of_f = as_of_epoch as f64;
++    FALLBACK_NUM_KEY_RE.captures_iter(text).any(|c| {
++        let Ok(raw) = c[6].parse::<f64>() else {
++            return false;
++        };
++        if !raw.is_finite() || raw <= 0.0 {
++            return false;
++        }
++        if raw >= 1_000_000_000_000_000.0 {
++            raw / 1_000_000.0 > as_of_f
++        } else if raw >= 1_000_000_000_000.0 {
++            raw / 1_000.0 > as_of_f
++        } else {
++            raw > as_of_f
++        }
++    })
++}
++
+ fn parse_iso(s: &str) -> Option<DateTime<Utc>> {
+-    DateTime::parse_from_rfc3339(s)
+-        .or_else(|_| DateTime::parse_from_rfc3339(&s.replacen(' ', "T", 1)))
++    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
++        return Some(dt.to_utc());
++    }
++    let mut normalized = s.replacen(' ', "T", 1);
++    if normalized.ends_with('z') {
++        normalized.pop();
++        normalized.push('Z');
++    }
++    if let Some(pos) = normalized.find('t')
++        && pos == 10
++    {
++        normalized.replace_range(pos..=pos, "T");
++    }
++    let bytes = normalized.as_bytes();
++    if bytes.len() >= 5 {
++        let sign_idx = bytes.len() - 5;
++        if matches!(bytes[sign_idx], b'+' | b'-')
++            && bytes[sign_idx + 1..].iter().all(u8::is_ascii_digit)
++        {
++            normalized.insert(bytes.len() - 2, ':');
++        }
++    }
++    DateTime::parse_from_rfc3339(&normalized)
+         .ok()
+         .map(|dt| dt.to_utc())
+ }
+ 
++fn parse_compact_iso(s: &str) -> Option<DateTime<Utc>> {
++    let caps = COMPACT_ISO_RE.captures(s)?;
++    if caps.get(0)?.as_str() != s {
++        return None;
++    }
++    let frac = caps
++        .get(7)
++        .map(|m| format!(".{}", m.as_str()))
++        .unwrap_or_default();
++    let rfc = format!(
++        "{}-{}-{}T{}:{}:{}{}{}",
++        &caps[1], &caps[2], &caps[3], &caps[4], &caps[5], &caps[6], frac, &caps[8]
++    );
++    parse_iso(&rfc)
++}
++
+ fn parse_datetime(s: &str) -> Option<DateTime<Utc>> {
+-    parse_iso(s).or_else(|| DateTime::parse_from_rfc2822(s).ok().map(|dt| dt.to_utc()))
++    parse_iso(s)
++        .or_else(|| parse_compact_iso(s))
++        .or_else(|| DateTime::parse_from_rfc2822(s).ok().map(|dt| dt.to_utc()))
+ }
+ 
+ fn decode_ascii_unicode_escapes(s: &str) -> String {
+@@ -609,6 +1072,138 @@ fn decode_ascii_unicode_escapes(s: &str) -> String {
+         .into_owned()
+ }
+ 
++fn decode_uuidv7_ms(uuid: &str) -> Option<u64> {
++    if uuid.len() != 36 {
++        return None;
++    }
++    let mut hex12 = String::with_capacity(12);
++    hex12.push_str(&uuid[0..8]);
++    hex12.push_str(&uuid[9..13]);
++    u64::from_str_radix(&hex12, 16).ok()
++}
++
++fn decode_ulid_ms(ulid: &str) -> Option<u64> {
++    if ulid.len() != 26 {
++        return None;
++    }
++    let mut ts: u64 = 0;
++    for ch in ulid.bytes().take(10) {
++        let val = CROCKFORD.iter().position(|&b| b == ch)? as u64;
++        ts = (ts << 5) | val;
++    }
++    Some(ts)
++}
++
++fn looks_like_ksuid_token(s: &str) -> bool {
++    s.len() == 27
++        && s.bytes().any(|b| b.is_ascii_digit())
++        && s.bytes().any(|b| b.is_ascii_alphabetic())
++}
++
++fn decode_ksuid_secs(ksuid: &str) -> Option<i64> {
++    if ksuid.len() != 27 {
++        return None;
++    }
++    let mut limbs = [0u32; 5];
++    for ch in ksuid.bytes() {
++        let digit = match ch {
++            b'0'..=b'9' => u64::from(ch - b'0'),
++            b'A'..=b'Z' => u64::from(ch - b'A') + 10,
++            b'a'..=b'z' => u64::from(ch - b'a') + 36,
++            _ => return None,
++        };
++        let mut carry = digit;
++        for limb in limbs.iter_mut().rev() {
++            let acc = u64::from(*limb) * 62 + carry;
++            *limb = (acc & 0xffff_ffff) as u32;
++            carry = acc >> 32;
++        }
++        if carry != 0 {
++            return None;
++        }
++    }
++    Some(KSUID_EPOCH_SECS + i64::from(limbs[0]))
++}
++
++fn decode_objectid_secs(oid: &str) -> Option<i64> {
++    if oid.len() != 24 {
++        return None;
++    }
++    u32::from_str_radix(&oid[0..8], 16).ok().map(i64::from)
++}
++
++fn detect_post_cutoff_snowflake(lower_key: &str, id: u64, as_of_ms: u64) -> Option<u64> {
++    let ts_offset = id >> 22;
++    if ts_offset == 0 {
++        return None;
++    }
++    if lower_key.contains("twitter") || lower_key.contains("tweet") {
++        let ts = ts_offset.saturating_add(TWITTER_SNOWFLAKE_EPOCH_MS);
++        return (ts > as_of_ms && ts <= MAX_PLAUSIBLE_EPOCH_MS)
++            .then_some(TWITTER_SNOWFLAKE_EPOCH_MS);
++    }
++    if lower_key.contains("discord") || lower_key.contains("guild") || lower_key.contains("channel")
++    {
++        let ts = ts_offset.saturating_add(DISCORD_SNOWFLAKE_EPOCH_MS);
++        return (ts > as_of_ms && ts <= MAX_PLAUSIBLE_EPOCH_MS)
++            .then_some(DISCORD_SNOWFLAKE_EPOCH_MS);
++    }
++    let ts_tw = ts_offset.saturating_add(TWITTER_SNOWFLAKE_EPOCH_MS);
++    if ts_tw > as_of_ms && ts_tw <= MAX_PLAUSIBLE_EPOCH_MS {
++        return Some(TWITTER_SNOWFLAKE_EPOCH_MS);
++    }
++    let ts_dc = ts_offset.saturating_add(DISCORD_SNOWFLAKE_EPOCH_MS);
++    if ts_dc > as_of_ms && ts_dc <= MAX_PLAUSIBLE_EPOCH_MS {
++        return Some(DISCORD_SNOWFLAKE_EPOCH_MS);
++    }
++    None
++}
++
++fn base64url_decode(input: &str) -> Option<Vec<u8>> {
++    let mut out = Vec::with_capacity(input.len() * 3 / 4);
++    let mut buf: u32 = 0;
++    let mut bits: u8 = 0;
++    for b in input.bytes() {
++        if b == b'=' {
++            break;
++        }
++        let val = match b {
++            b'A'..=b'Z' => b - b'A',
++            b'a'..=b'z' => b - b'a' + 26,
++            b'0'..=b'9' => b - b'0' + 52,
++            b'-' | b'+' => 62,
++            b'_' | b'/' => 63,
++            _ => return None,
++        };
++        buf = (buf << 6) | u32::from(val);
++        bits += 6;
++        if bits >= 8 {
++            bits -= 8;
++            out.push(((buf >> bits) & 0xff) as u8);
++        }
++    }
++    Some(out)
++}
++
++fn base64url_encode(data: &[u8]) -> String {
++    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
++    for chunk in data.chunks(3) {
++        let b0 = u32::from(chunk[0]);
++        let b1 = chunk.get(1).copied().map_or(0, u32::from);
++        let b2 = chunk.get(2).copied().map_or(0, u32::from);
++        let triple = (b0 << 16) | (b1 << 8) | b2;
++        out.push(BASE64URL[((triple >> 18) & 0x3f) as usize] as char);
++        out.push(BASE64URL[((triple >> 12) & 0x3f) as usize] as char);
++        if chunk.len() > 1 {
++            out.push(BASE64URL[((triple >> 6) & 0x3f) as usize] as char);
++        }
++        if chunk.len() > 2 {
++            out.push(BASE64URL[(triple & 0x3f) as usize] as char);
++        }
++    }
++    out
++}
++
+ fn trim_leading_ws(bytes: &[u8]) -> &[u8] {
+     let i = bytes
+         .iter()
+@@ -651,11 +1246,14 @@ mod tests {
+     const AS_OF: i64 = 1_740_873_599; // 2025-03-01T23:59:59Z
+ 
+     #[test]
+-    fn only_content_type_survives_and_gzip_is_refused() {
++    fn only_content_type_survives_and_compressed_encodings_are_refused() {
+         let got = headers(
+             [
+                 ("Content-Type", "text/event-stream"),
+                 ("Date", "Sat, 07 Nov 2026 00:06:53 GMT"),
++                ("Set-Cookie", "sid=1; Expires=Sun, 29 Nov 2026 09:40:09 GMT"),
++                ("Last-Modified", "Sun, 29 Nov 2026 09:40:09 GMT"),
++                ("X-Ratelimit-Reset", "1795916409"),
+                 ("anthropic-ratelimit-tokens-reset", "2026-11-07T00:07:00Z"),
+             ]
+             .into_iter(),
+@@ -665,14 +1263,16 @@ mod tests {
+             got,
+             vec![("Content-Type".to_owned(), "text/event-stream".to_owned())]
+         );
+-        let compressed = headers(
+-            [
+-                ("Content-Type", "application/json"),
+-                ("Content-Encoding", "gzip"),
+-            ]
+-            .into_iter(),
+-        );
+-        assert_eq!(compressed.unwrap_err(), "gzip");
++        for enc in ["gzip", "br", "zstd", "deflate"] {
++            let compressed = headers(
++                [
++                    ("Content-Type", "application/json"),
++                    ("Content-Encoding", enc),
++                ]
++                .into_iter(),
++            );
++            assert_eq!(compressed.unwrap_err(), enc);
++        }
+     }
+ 
+     fn scrubbed(chunks: &[&[u8]]) -> String {
+@@ -709,16 +1309,20 @@ mod tests {
+         let key = SessionKey::new();
+         let mut s = Scrub::with_session(AS_OF, key, Some("pinned-model".into()));
+         let payload = concat!(
+-            r#"{"\u0063reated":1794010015,"expires_at":1794013615.5,"completed_at":1794010015123,"#,
++            r#"{"\u0063reated":1794010015,"\u0043reated_at":1794010016,"expires_at":1794013615.5,"completed_at":1794010015123,"#,
+             r#""model":"claude-sonnet-4-5-20250929","system_fingerprint":"fp_live","#,
+             r#""id":"msg_011Cgpbk3vJbJgHYddFj3tgZ","id2":"msg_011Cgpbk3vJbJgHYddFj3tgZ","#,
+             r#""thread":"01a1e664-d942-7e73-bdb5-937a9a06d4da","ulid":"01KAGQ8B9KABCDEFGHJKMNPQRS","#,
++            r#""ksuid":"3MlDlJTNT59WFWRiN8KrmiJXWPv","oid":"6b0b8279a1b2c3d4e5f60718","#,
++            r#""snowflake_id":2126853688390656837,"compact":"20261129T014009Z","frac":"2026-11-29T09:40:09.123456+08:00","#,
++            r#""nested":"{\"created\":1795916409}","jwt":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c3JfNDIiLCJpYXQiOjE3OTU5MTY0MDksIm5iZiI6MTc5NTkxNjQwOSwiZXhwIjoxNzk1OTIwMDA5fQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c","#,
+             r#""error":{"message":"Reset 2026-11-27T15:10:00Z (Fri, 27 Nov 2026 15:10:00 GMT), deprecated 2026-04-01; ok 2025-01-10"}}"#
+         );
+         let mut out = s.push(payload.as_bytes());
+         out.extend(s.finish());
+         let v: Value = serde_json::from_slice(&out).unwrap();
+         assert_eq!(v["created"], AS_OF);
++        assert_eq!(v["Created_at"], AS_OF);
+         assert_eq!(v["expires_at"], AS_OF);
+         assert_eq!(v["completed_at"], AS_OF * 1_000);
+         assert_eq!(v["model"], "pinned-model");
+@@ -727,11 +1331,38 @@ mod tests {
+         assert!(!v["id"].as_str().unwrap().contains("1Cgpbk"));
+         assert_eq!(v["thread"].as_str().unwrap().chars().nth(14), Some('4'));
+         assert!(!v["ulid"].as_str().unwrap().starts_with("01KAGQ8B9K"));
++        assert_eq!(decode_ksuid_secs(v["ksuid"].as_str().unwrap()), Some(AS_OF));
++        assert_eq!(
++            decode_objectid_secs(v["oid"].as_str().unwrap()),
++            Some(AS_OF)
++        );
++        assert_ne!(
++            v["snowflake_id"].as_u64().unwrap(),
++            2_126_853_688_390_656_837
++        );
++        assert_eq!(v["compact"], "20250301T235959Z");
++        assert_eq!(v["frac"], "2025-03-01T23:59:59Z");
++        assert!(!v["nested"].as_str().unwrap().contains("1795916409"));
++        assert!(!v["jwt"].as_str().unwrap().contains("SflKxwRJSMe"));
+         let msg = v["error"]["message"].as_str().unwrap();
+         assert!(!msg.contains("2026"), "{msg}");
+         assert!(msg.contains("2025-01-10"), "{msg}");
+     }
+ 
++    #[test]
++    fn pre_cutoff_timestamps_and_ids_are_preserved() {
++        let mut s = Scrub::new(AS_OF);
++        let payload = r#"{"created":1717200000,"uuid":"018f0000-0000-7000-8000-000000000000","ksuid":"2hFq6uo3gMV2Ob85vwcGlRNzqXv","oid":"665a6480a1b2c3d4e5f60718","compact":"20240601T000000Z"}"#;
++        let mut out = s.push(payload.as_bytes());
++        out.extend(s.finish());
++        let v: Value = serde_json::from_slice(&out).unwrap();
++        assert_eq!(v["created"], 1_717_200_000);
++        assert_eq!(v["uuid"], "018f0000-0000-7000-8000-000000000000");
++        assert_eq!(v["ksuid"], "2hFq6uo3gMV2Ob85vwcGlRNzqXv");
++        assert_eq!(v["oid"], "665a6480a1b2c3d4e5f60718");
++        assert_eq!(v["compact"], "20240601T000000Z");
++    }
++
+     #[test]
+     fn pending_buffer_stays_bounded_on_pathological_streams() {
+         let mut s = Scrub::new(AS_OF).with_max_pending(1024);
+-- 
+2.50.1 (Apple Git-155)
+

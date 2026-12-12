@@ -1,0 +1,25 @@
+[package]
+name = "epochal-hardened-scrub"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Hardened streaming temporal scrubber, request-side temporal firewall, and differential fuzzer for Epochal Time Portal proxies."
+
+[dependencies]
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["alloc", "std"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

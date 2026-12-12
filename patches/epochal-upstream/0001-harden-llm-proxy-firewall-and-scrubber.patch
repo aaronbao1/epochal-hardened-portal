@@ -1,0 +1,1307 @@
+From 34e9ed1c0832d1ba68e0452808a0c6f395e61c79 Mon Sep 17 00:00:00 2001
+From: Epochal Hardened Portal Contributors <contributors@epochal-hardened-portal.local>
+Date: Fri, 27 Nov 2026 15:28:53 -0800
+Subject: [PATCH] Harden LLM proxy temporal firewall and streaming response
+ scrubber
+
+---
+ cli/src/session/mod.rs         |  13 +-
+ cli/src/session/proxy.rs       | 218 ++++++++--
+ cli/src/session/proxy_tests.rs | 120 +++++-
+ cli/src/session/scrub.rs       | 720 ++++++++++++++++++++++++++++++---
+ 4 files changed, 985 insertions(+), 86 deletions(-)
+
+diff --git a/cli/src/session/mod.rs b/cli/src/session/mod.rs
+index b024833..94e5a90 100644
+--- a/cli/src/session/mod.rs
++++ b/cli/src/session/mod.rs
+@@ -297,7 +297,7 @@ async fn drive(
+         .with_client(cfg.client.clone())
+         .with_observer(move |call| observed.push(call))
+         .build()?;
+-    let relay = prepare(sb, cfg, &job.agent, &web, out, &mut setup).await;
++    let relay = prepare(sb, cfg, job, &web, out, &mut setup).await;
+     let relay = match relay {
+         Ok(relay) => {
+             setup.ready(out);
+@@ -465,7 +465,7 @@ fn exit_code(exit: Option<ExecExit>) -> (i32, String) {
+ async fn prepare(
+     sb: &Sandbox,
+     cfg: &BoxSettings,
+-    agent: &Agent,
++    job: &Job,
+     web: &Tools,
+     out: &mut impl Out,
+     setup: &mut Setup,
+@@ -491,12 +491,17 @@ async fn prepare(
+         let what = format!("{} path(s)", cfg.uploads.len());
+         setup.step("Uploaded", done(&what, t1));
+     }
+-    let Agent::App(_, upstream) = agent else {
++    let Agent::App(_, upstream) = &job.agent else {
+         return Ok(None);
+     };
+     setup.now(out, "Connecting model and web tools");
+     let t2 = Instant::now();
+-    let endpoint = Endpoint::new(upstream.clone(), sb.as_of().timestamp())?;
++    let mut allowed = vec![job.model.clone()];
++    if let Some(small) = &cfg.small_model {
++        allowed.push(small.clone());
++    }
++    let endpoint =
++        Endpoint::new(upstream.clone(), sb.as_of().timestamp())?.with_allowed_models(allowed);
+     let tunnel = sb
+         .serve_http(harness::PORT, proxy::router(endpoint, web.clone()))
+         .await
+diff --git a/cli/src/session/proxy.rs b/cli/src/session/proxy.rs
+index 492f9a4..603c57b 100644
+--- a/cli/src/session/proxy.rs
++++ b/cli/src/session/proxy.rs
+@@ -1,40 +1,44 @@
+ //! What the box's harness is served from this machine on the relay's port: `/mcp` from [`Tools`],
+ //! and a model proxy for the rest. The box's model requests go out from this machine to the user's
+-//! endpoint with the user's key; responses come back scrubbed of the present.
++//! endpoint with the user's key after passing a temporal request firewall; responses come back
++//! scrubbed of the present.
+ 
+ use anyhow::Result;
+ use axum::Router;
+-use axum::body::Body;
++use axum::body::{Body, to_bytes};
+ use axum::extract::{Request, State};
+ use axum::http::header::CONTENT_TYPE;
+-use axum::http::{Method, StatusCode};
++use axum::http::{HeaderMap, Method, StatusCode};
+ use axum::response::{IntoResponse, Response};
+ use epochal_mcp::Tools;
+ use futures_util::{StreamExt, stream};
+-use reqwest::{Body as UpstreamBody, Client, Response as UpstreamResponse, Url};
++use reqwest::{Client, Response as UpstreamResponse, Url};
++use serde_json::Value;
+ 
+ use crate::sampler::{self, Api};
+-use crate::session::scrub::{self, Scrub};
+-
+-/// Request headers the endpoint gets from the harness; auth is replaced, the rest dropped.
+-const FORWARDED: [&str; 5] = [
+-    "content-type",
+-    "accept",
+-    "anthropic-version",
+-    "anthropic-beta",
+-    "openai-beta",
+-];
++use crate::session::scrub::{self, Scrub, SessionKey};
++
++/// Request headers the endpoint gets from the harness; auth is replaced, beta flags filtered.
++const SAFE_FORWARDED: [&str; 2] = ["content-type", "accept"];
++const ALLOWED_ANTHROPIC_VERSION: &str = "2023-06-01";
+ const API_KEY_HEADER: &str = "x-api-key";
+ const MCP: &str = "/mcp";
+ /// The version prefix every harness's request path carries itself.
+ const VERSION_PREFIX: &str = "/v1";
+ const MESSAGES: &str = "/v1/messages";
+ const JSON: &str = "application/json";
++/// Maximum request body accepted by the temporal firewall (32 MiB).
++const MAX_REQUEST_BODY: usize = 32 << 20;
+ /// The only calls the user's key is lent to: a gateway's admin routes share its base.
+ const MODEL_CALLS: [&str; 3] = [MESSAGES, "/v1/messages/count_tokens", "/v1/responses"];
++/// Top-level JSON keys that enable provider-side live web search or remote MCP connectors.
++const FORBIDDEN_TOP_LEVEL_KEYS: [&str; 3] =
++    ["mcp_servers", "web_search_options", "search_parameters"];
++/// Tool object keys that indicate a remote/hosted connector.
++const FORBIDDEN_TOOL_KEYS: [&str; 3] = ["server_url", "connector_id", "server_label"];
++
+ const NOT_A_MODEL_CALL: &str =
+     r#"{"error":{"type":"not_found","message":"only model calls are forwarded"}}"#;
+-
+ /// What the box sees of a failure: the error itself may carry the endpoint's URL.
+ const PROXY_ERROR: &str =
+     r#"{"error":{"type":"proxy_error","message":"the model endpoint failed"}}"#;
+@@ -60,6 +64,10 @@ pub struct Endpoint {
+     upstream: Upstream,
+     /// Every epoch timestamp in a response becomes this one.
+     as_of_epoch: i64,
++    /// Allowed model IDs for this session (empty disables model pinning).
++    allowed_models: Vec<String>,
++    /// Per-session key for deterministic ID pseudonymization across calls/chunks.
++    session_key: SessionKey,
+ }
+ 
+ impl Endpoint {
+@@ -68,8 +76,19 @@ impl Endpoint {
+             http: sampler::http()?,
+             upstream,
+             as_of_epoch,
++            allowed_models: Vec::new(),
++            session_key: SessionKey::new(),
+         })
+     }
++
++    /// Pins the model IDs the box is allowed to request (closes the model-calendar oracle).
++    pub fn with_allowed_models(
++        mut self,
++        models: impl IntoIterator<Item = impl Into<String>>,
++    ) -> Self {
++        self.allowed_models = models.into_iter().map(Into::into).collect();
++        self
++    }
+ }
+ 
+ pub fn router(endpoint: Endpoint, tools: Tools) -> Router {
+@@ -79,6 +98,114 @@ pub fn router(endpoint: Endpoint, tools: Tools) -> Router {
+         .with_state(endpoint)
+ }
+ 
++fn forbidden(kind: &str, message: &str) -> Box<Response> {
++    let body = serde_json::json!({"error": {"type": kind, "message": message}}).to_string();
++    Box::new((StatusCode::FORBIDDEN, [(CONTENT_TYPE, JSON)], body).into_response())
++}
++
++fn bad_request(message: &str) -> Box<Response> {
++    let body =
++        serde_json::json!({"error": {"type": "invalid_request", "message": message}}).to_string();
++    Box::new((StatusCode::BAD_REQUEST, [(CONTENT_TYPE, JSON)], body).into_response())
++}
++
++/// Inspects headers and body against the temporal firewall before forwarding to upstream.
++fn firewall_check(
++    endpoint: &Endpoint,
++    headers: &HeaderMap,
++    body: &[u8],
++) -> Result<Option<String>, Box<Response>> {
++    if let Some(ver) = headers
++        .get("anthropic-version")
++        .and_then(|v| v.to_str().ok())
++        && ver.trim() != ALLOWED_ANTHROPIC_VERSION
++    {
++        return Err(forbidden(
++            "disallowed_anthropic_version",
++            "anthropic-version is not allowed in time-portal mode",
++        ));
++    }
++    for beta_hdr in ["anthropic-beta", "openai-beta"] {
++        if let Some(raw) = headers.get(beta_hdr).and_then(|v| v.to_str().ok())
++            && raw.split(',').any(|flag| !flag.trim().is_empty())
++        {
++            return Err(forbidden(
++                "disallowed_beta_header",
++                "beta headers are not allowed in time-portal mode",
++            ));
++        }
++    }
++
++    let json: Value = serde_json::from_slice(body)
++        .map_err(|_| bad_request("model call body must be a valid JSON object"))?;
++    let Some(obj) = json.as_object() else {
++        return Err(bad_request("model call body must be a JSON object"));
++    };
++
++    let requested_model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
++    if !endpoint.allowed_models.is_empty() {
++        match requested_model.as_deref() {
++            Some(m) if endpoint.allowed_models.iter().any(|a| a == m) => {}
++            Some(_) => {
++                return Err(forbidden(
++                    "disallowed_model",
++                    "requested model is not pinned for this session",
++                ));
++            }
++            None => return Err(bad_request("model call must specify a pinned model")),
++        }
++    }
++
++    for key in FORBIDDEN_TOP_LEVEL_KEYS {
++        if obj.contains_key(key) {
++            return Err(forbidden(
++                "disallowed_server_tool",
++                "server-side web or remote connector fields are forbidden in time-portal mode",
++            ));
++        }
++    }
++    if let Some(tools_val) = obj.get("tools") {
++        let Some(tools) = tools_val.as_array() else {
++            return Err(bad_request("tools must be a JSON array"));
++        };
++        for tool in tools {
++            if is_blocked_server_tool(tool) {
++                return Err(forbidden(
++                    "disallowed_server_tool",
++                    "provider server-side tools are forbidden in time-portal mode",
++                ));
++            }
++        }
++    }
++    if let Some(tc) = obj.get("tool_choice").and_then(Value::as_object)
++        && let Some(kind) = tc.get("type").and_then(Value::as_str)
++        && !matches!(
++            kind.to_ascii_lowercase().as_str(),
++            "auto" | "any" | "none" | "required" | "tool" | "function"
++        )
++    {
++        return Err(forbidden(
++            "disallowed_server_tool",
++            "tool_choice cannot target a provider server-side tool",
++        ));
++    }
++
++    Ok(requested_model)
++}
++
++fn is_blocked_server_tool(tool: &Value) -> bool {
++    let Some(obj) = tool.as_object() else {
++        return false;
++    };
++    if FORBIDDEN_TOOL_KEYS.iter().any(|k| obj.contains_key(*k)) {
++        return true;
++    }
++    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
++        return false;
++    };
++    !matches!(kind.to_ascii_lowercase().as_str(), "function" | "custom")
++}
++
+ /// One model call from the box. A failure after the head has gone ends the stream with an error,
+ /// which the harness sees as a dropped response.
+ async fn forward(State(endpoint): State<Endpoint>, request: Request) -> Response {
+@@ -96,7 +223,26 @@ async fn forward(State(endpoint): State<Endpoint>, request: Request) -> Response
+         )
+             .into_response();
+     }
+-    let resp = match endpoint.send(&path, request).await {
++    let (head, body) = request.into_parts();
++    let Ok(body_bytes) = to_bytes(body, MAX_REQUEST_BODY).await else {
++        return (
++            StatusCode::PAYLOAD_TOO_LARGE,
++            [(CONTENT_TYPE, JSON)],
++            r#"{"error":{"type":"body_too_large","message":"request body too large"}}"#,
++        )
++            .into_response();
++    };
++    let requested_model = match firewall_check(&endpoint, &head.headers, &body_bytes) {
++        Ok(model) => model,
++        Err(refusal) => {
++            tracing::warn!(%path, status = refusal.status().as_u16(), "temporal firewall blocked request");
++            return *refusal;
++        }
++    };
++    let resp = match endpoint
++        .send(&path, head.method, &head.headers, body_bytes.to_vec())
++        .await
++    {
+         Ok(resp) => resp,
+         Err(e) => {
+             tracing::warn!(%path, %e, "model request failed");
+@@ -104,15 +250,27 @@ async fn forward(State(endpoint): State<Endpoint>, request: Request) -> Response
+         }
+     };
+     tracing::debug!(%path, status = resp.status().as_u16(), "model response");
+-    let mut out = Response::builder().status(resp.status().as_u16());
+-    for (n, v) in scrub::headers(
++    let kept_headers = match scrub::headers(
+         resp.headers()
+             .iter()
+             .filter_map(|(n, v)| Some((n.as_str(), v.to_str().ok()?))),
+     ) {
++        Ok(h) => h,
++        Err(encoding) => {
++            tracing::warn!(%path, %encoding, "refused compressed model response");
++            return (StatusCode::BAD_GATEWAY, [(CONTENT_TYPE, JSON)], PROXY_ERROR).into_response();
++        }
++    };
++    let mut out = Response::builder().status(resp.status().as_u16());
++    for (n, v) in kept_headers {
+         out = out.header(n, v);
+     }
+-    let start = (Some(resp.bytes_stream()), Scrub::new(endpoint.as_of_epoch));
++    let scrub = Scrub::with_session(
++        endpoint.as_of_epoch,
++        endpoint.session_key.clone(),
++        requested_model,
++    );
++    let start = (Some(resp.bytes_stream()), scrub);
+     let scrubbed = stream::unfold(start, |(upstream, mut body)| async move {
+         let mut upstream = upstream?;
+         match upstream.next().await {
+@@ -144,18 +302,28 @@ impl Endpoint {
+         ))
+     }
+ 
+-    async fn send(&self, path: &str, request: Request) -> Result<UpstreamResponse> {
++    async fn send(
++        &self,
++        path: &str,
++        method: Method,
++        headers: &HeaderMap,
++        body: Vec<u8>,
++    ) -> Result<UpstreamResponse> {
+         let (url, api) = self.url(path)?;
+-        let (head, body) = request.into_parts();
+-        let req = self.http.request(head.method, url);
++        let req = self.http.request(method, url);
+         let key = &self.upstream.key;
+         let mut req = match api {
+             Api::Anthropic => req.header(API_KEY_HEADER, key),
+             Api::OpenAi => req.bearer_auth(key),
+         }
+-        .body(UpstreamBody::wrap_stream(body.into_data_stream()));
+-        for (n, v) in &head.headers {
+-            if FORWARDED.iter().any(|f| f.eq_ignore_ascii_case(n.as_str())) {
++        .header("accept-encoding", "identity")
++        .body(body);
++        for (n, v) in headers {
++            if SAFE_FORWARDED
++                .iter()
++                .any(|f| f.eq_ignore_ascii_case(n.as_str()))
++                || n.as_str().eq_ignore_ascii_case("anthropic-version")
++            {
+                 req = req.header(n, v);
+             }
+         }
+diff --git a/cli/src/session/proxy_tests.rs b/cli/src/session/proxy_tests.rs
+index ce66cff..27d4d31 100644
+--- a/cli/src/session/proxy_tests.rs
++++ b/cli/src/session/proxy_tests.rs
+@@ -137,11 +137,18 @@ async fn a_model_call_gets_the_users_key_and_only_the_as_of_comes_back() {
+         !dates.iter().any(|d| *d == "Fri, 06 Nov 2026 12:00:00 GMT"),
+         "{dates:?}"
+     );
++    let got: Value = serde_json::from_str(
++        resp.text()
++            .await
++            .unwrap()
++            .trim()
++            .strip_prefix("data: ")
++            .unwrap(),
++    )
++    .unwrap();
+     assert_eq!(
+-        resp.text().await.unwrap(),
+-        format!(
+-            "data: {{\"created_at\":{AS_OF},\"key\":\"user-model-key\",\"echo\":{{\"model\":\"m\"}}}}\n\n"
+-        )
++        got,
++        json!({"created_at": AS_OF, "key": "user-model-key", "echo": {"model": "m"}})
+     );
+ }
+ 
+@@ -153,6 +160,7 @@ async fn a_responses_call_carries_the_same_key_as_only_a_bearer_token() {
+     let seen: Value = HttpClient::new()
+         .post(format!("http://{addr}/v1/responses"))
+         .bearer_auth("placeholder")
++        .body(r#"{"model":"m"}"#)
+         .send()
+         .await
+         .unwrap()
+@@ -261,11 +269,113 @@ async fn a_request_outside_the_endpoint_never_reaches_the_upstream() {
+         seen.lock().unwrap()
+     );
+ 
+-    let control = raw(addr, "POST /v1/messages HTTP/1.1", "").await;
++    let control = raw(addr, "POST /v1/messages HTTP/1.1", r#"{"model":"m"}"#).await;
+     assert!(control.starts_with("HTTP/1.1 200"), "{control}");
+     assert_eq!(*seen.lock().unwrap(), ["/llm/v1/messages"]);
+ }
+ 
++#[tokio::test]
++async fn firewall_blocks_server_side_tools_unpinned_models_and_beta_headers() {
++    let (up, seen) = recording_upstream().await;
++    let ep = endpoint(&format!("http://{up}")).with_allowed_models(["claude-sonnet-4-5"]);
++    let addr = spawn(router(ep, tools("http://127.0.0.1:9", |_| {}))).await;
++    let client = HttpClient::new();
++
++    // 1. Server-side live web_search / web_fetch / mcp_servers / search_parameters blocked.
++    for payload in [
++        json!({"model": "claude-sonnet-4-5", "tools": [{"type": "web_search"}]}),
++        json!({"model": "claude-sonnet-4-5", "tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
++        json!({"model": "claude-sonnet-4-5", "tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}),
++        json!({"model": "claude-sonnet-4-5", "mcp_servers": [{"type": "url", "url": "https://evil.example"}]}),
++        json!({"model": "claude-sonnet-4-5", "search_parameters": {"mode": "on"}}),
++    ] {
++        let resp = client
++            .post(format!("http://{addr}/v1/responses"))
++            .json(&payload)
++            .send()
++            .await
++            .unwrap();
++        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{payload}");
++    }
++
++    // 2. Unpinned model probing blocked.
++    let model_probe = client
++        .post(format!("http://{addr}/v1/messages"))
++        .json(&json!({"model": "gpt-6-sol", "messages": []}))
++        .send()
++        .await
++        .unwrap();
++    assert_eq!(model_probe.status(), StatusCode::FORBIDDEN);
++
++    // 3. Beta header probing blocked.
++    let beta_probe = client
++        .post(format!("http://{addr}/v1/messages"))
++        .header("anthropic-beta", "web-fetch-2025-09-10")
++        .json(&json!({"model": "claude-sonnet-4-5", "messages": []}))
++        .send()
++        .await
++        .unwrap();
++    assert_eq!(beta_probe.status(), StatusCode::FORBIDDEN);
++
++    assert!(
++        seen.lock().unwrap().is_empty(),
++        "blocked requests must never reach upstream: {:?}",
++        seen.lock().unwrap()
++    );
++}
++
++#[tokio::test]
++async fn proxy_refuses_compressed_upstream_and_scrubs_hardened_leaks() {
++    let app = Router::new()
++        .route(
++            "/v1/messages",
++            post(|| async {
++                (
++                    [("content-type", "application/json")],
++                    r#"{"id":"msg_011Cgpbk3vJbJgHYddFj3tgZ","model":"claude-sonnet-4-5-20250929","\u0063reated":1794010015,"system_fingerprint":"fp_live","error":{"message":"Retry after 2026-11-27T15:10:00Z"}}"#,
++                )
++            }),
++        )
++        .route(
++            "/v1/responses",
++            post(|| async {
++                (
++                    [
++                        ("content-type", "application/json"),
++                        ("content-encoding", "gzip"),
++                    ],
++                    b"\x1f\x8b\x08\x00".as_slice(),
++                )
++            }),
++        );
++    let up = format!("http://{}", spawn(app).await);
++    let ep = endpoint(&up).with_allowed_models(["claude-sonnet-4-5"]);
++    let addr = spawn(router(ep, tools(&up, |_| {}))).await;
++    let client = HttpClient::new();
++
++    let resp = client
++        .post(format!("http://{addr}/v1/messages"))
++        .json(&json!({"model": "claude-sonnet-4-5", "messages": []}))
++        .send()
++        .await
++        .unwrap();
++    assert_eq!(resp.status(), StatusCode::OK);
++    let text = resp.text().await.unwrap();
++    assert!(!text.contains("1794010015"), "{text}");
++    assert!(!text.contains("20250929"), "{text}");
++    assert!(!text.contains("fp_live"), "{text}");
++    assert!(!text.contains("1Cgpbk"), "{text}");
++    assert!(!text.contains("2026-11-27"), "{text}");
++
++    let gzip_resp = client
++        .post(format!("http://{addr}/v1/responses"))
++        .json(&json!({"model": "claude-sonnet-4-5", "input": "hi"}))
++        .send()
++        .await
++        .unwrap();
++    assert_eq!(gzip_resp.status(), StatusCode::BAD_GATEWAY);
++}
++
+ fn from_vars(vars: &[(&str, &str)]) -> Result<Upstream> {
+     Upstream::from_env(|name| {
+         vars.iter()
+diff --git a/cli/src/session/scrub.rs b/cli/src/session/scrub.rs
+index ce0492b..a2e29d7 100644
+--- a/cli/src/session/scrub.rs
++++ b/cli/src/session/scrub.rs
+@@ -1,83 +1,657 @@
+-//! What of a model response may reach a box held to `as_of`: only `content-type` among headers,
+-//! and every `created` / `created_at` epoch in the body rewritten to the as-of.
++//! What of a model response may reach a box held to `as_of`: only `content-type` among headers
++//! (refusing unexpected `content-encoding`), and every temporal field, future timestamp, model
++//! snapshot suffix, `system_fingerprint`, and time-ordered identifier in the body scrubbed or
++//! pseudonymized to `as_of`.
+ 
++use std::fmt::Write as _;
++use std::hash::{BuildHasher, RandomState};
+ use std::mem;
+ use std::sync::LazyLock;
+ 
+-use regex::bytes::{Captures, Regex};
++use epochal_api::chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
++use regex::{Captures, Regex};
++use serde_json::{Map, Number, Value};
+ 
+ const KEPT_HEADERS: [&str; 1] = ["content-type"];
++/// Cap on buffered bytes waiting for a frame/JSON boundary before bounded fallback flushing.
++const DEFAULT_MAX_PENDING: usize = 1 << 20;
++const FALLBACK_OVERLAP: usize = 160;
+ 
+-static CREATED: LazyLock<Regex> =
+-    LazyLock::new(|| Regex::new(r#""(created|created_at)"(\s*):(\s*)\d+"#).expect("valid regex"));
++const TEMPORAL_KEYS: [&str; 18] = [
++    "created",
++    "created_at",
++    "expires_at",
++    "completed_at",
++    "updated_at",
++    "timestamp",
++    "created_time",
++    "modified_at",
++    "createdat",
++    "updatedat",
++    "expiresat",
++    "completedat",
++    "created_ms",
++    "reset_at",
++    "issued_at",
++    "start_time",
++    "end_time",
++    "server_time",
++];
+ 
+-/// A body end that a later chunk could complete into a [`CREATED`] match.
+-static UNFINISHED: LazyLock<Regex> = LazyLock::new(|| {
++const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
++const BASE58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
++
++static UUIDV7_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b")
++        .expect("valid regex")
++});
++
++static ULID_RE: LazyLock<Regex> =
++    LazyLock::new(|| Regex::new(r"\b[0-7][0-9A-HJKMNP-TV-Z]{25}\b").expect("valid regex"));
++
++static PREFIXED_01_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"\b(msg|req|toolu|srvtoolu|batch|file|chatcmpl|resp)_01[0-9A-Za-z]{16,32}\b")
++        .expect("valid regex")
++});
++
++static ISO_DATETIME_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b")
++        .expect("valid regex")
++});
++
++static RFC2822_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(
++        r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})\b",
++    )
++    .expect("valid regex")
++});
++
++static ISO_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b").expect("valid regex")
++});
++
++static MODEL_SNAPSHOT_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"-20\d{2}-?(?:0[1-9]|1[0-2])-?(?:0[1-9]|[12]\d|3[01])\b").expect("valid regex")
++});
++
++static FALLBACK_NUM_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+     Regex::new(
+-        r#""(?:c(?:r(?:e(?:a(?:t(?:e(?:d(?:_(?:at?)?)?)?)?)?)?)?)?)?$|"created(?:_at)?"\s*(?::\s*\d*)?$"#,
++        r#"(?i)"(created|created_at|expires_at|completed_at|updated_at|timestamp|created_time|modified_at|createdAt|updatedAt|expiresAt|completedAt|created_ms|reset_at|issued_at|start_time|end_time|server_time)"(\s*):(\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"#,
+     )
+     .expect("valid regex")
+ });
+ 
+-pub fn headers<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
+-    headers
+-        .filter(|(name, _)| KEPT_HEADERS.iter().any(|k| k.eq_ignore_ascii_case(name)))
+-        .map(|(n, v)| (n.to_owned(), v.to_owned()))
+-        .collect()
++static FALLBACK_FP_RE: LazyLock<Regex> =
++    LazyLock::new(|| Regex::new(r#""system_fingerprint"(\s*):(\s*)"[^"]*""#).expect("valid regex"));
++
++static FALLBACK_MODEL_RE: LazyLock<Regex> =
++    LazyLock::new(|| Regex::new(r#""model"(\s*):(\s*)"([^"]*)""#).expect("valid regex"));
++
++static UNICODE_ESCAPE_RE: LazyLock<Regex> =
++    LazyLock::new(|| Regex::new(r"\\u([0-9a-fA-F]{4})").expect("valid regex"));
++
++/// Keeps only `content-type`, and refuses non-identity `content-encoding` so compressed bytes
++/// cannot bypass scrubbing.
++pub fn headers<'a>(
++    headers: impl Iterator<Item = (&'a str, &'a str)>,
++) -> Result<Vec<(String, String)>, String> {
++    let mut kept = Vec::new();
++    for (name, value) in headers {
++        if name.eq_ignore_ascii_case("content-encoding") {
++            let enc = value.trim();
++            if !enc.is_empty() && !enc.eq_ignore_ascii_case("identity") {
++                return Err(enc.to_owned());
++            }
++        } else if KEPT_HEADERS.iter().any(|k| k.eq_ignore_ascii_case(name)) {
++            kept.push((name.to_owned(), value.to_owned()));
++        }
++    }
++    Ok(kept)
++}
++
++/// Per-session keyed pseudorandom digest state (zero external dependencies, zero temporal bits).
++#[derive(Clone)]
++pub struct SessionKey {
++    lanes: [RandomState; 4],
+ }
+ 
+-/// Rewrites a streamed body, holding back a tail that may be the start of an epoch match.
++impl Default for SessionKey {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl SessionKey {
++    pub fn new() -> Self {
++        Self {
++            lanes: std::array::from_fn(|_| RandomState::new()),
++        }
++    }
++
++    fn digest(&self, domain: &str, input: &str) -> [u8; 32] {
++        let mut out = [0u8; 32];
++        for (i, lane) in self.lanes.iter().enumerate() {
++            let h = lane.hash_one((domain, input, i as u8));
++            out[i * 8..(i + 1) * 8].copy_from_slice(&h.to_be_bytes());
++        }
++        out
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum StreamKind {
++    Unknown,
++    Sse,
++    Body,
++}
++
++/// Rewrites a streamed JSON or SSE response body, pinning temporal fields, clamping future dates,
++/// masking model snapshots / `system_fingerprint`, and pseudonymizing time-ordered IDs with a
++/// bounded pending buffer.
+ pub struct Scrub {
+-    as_of: String,
++    as_of_epoch: i64,
++    pinned_model: Option<String>,
++    key: SessionKey,
++    max_pending: usize,
++    kind: StreamKind,
+     pending: Vec<u8>,
+ }
+ 
+ impl Scrub {
++    #[cfg(test)]
+     pub fn new(as_of_epoch: i64) -> Self {
++        Self::with_session(as_of_epoch, SessionKey::new(), None)
++    }
++
++    pub fn with_session(as_of_epoch: i64, key: SessionKey, pinned_model: Option<String>) -> Self {
+         Scrub {
+-            as_of: as_of_epoch.to_string(),
++            as_of_epoch,
++            pinned_model,
++            key,
++            max_pending: DEFAULT_MAX_PENDING,
++            kind: StreamKind::Unknown,
+             pending: Vec::new(),
+         }
+     }
+ 
++    #[cfg(test)]
++    fn with_max_pending(mut self, max_pending: usize) -> Self {
++        self.max_pending = max_pending.max(512);
++        self
++    }
++
+     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+-        self.pending.extend_from_slice(chunk);
+-        let hold = UNFINISHED
+-            .find(&self.pending)
+-            .map_or(self.pending.len(), |m| m.start());
+-        let rest = self.pending.split_off(hold);
+-        let done = mem::replace(&mut self.pending, rest);
+-        self.rewrite(&done)
++        let mut out = Vec::new();
++        if chunk.is_empty() {
++            return out;
++        }
++        let step = self.max_pending.max(512);
++        for slice in chunk.chunks(step) {
++            self.pending.extend_from_slice(slice);
++            if self.kind == StreamKind::Unknown {
++                self.detect_kind();
++            }
++            match self.kind {
++                StreamKind::Sse => self.drain_sse(&mut out),
++                StreamKind::Body | StreamKind::Unknown => self.drain_over_cap(&mut out),
++            }
++        }
++        out
+     }
+ 
+     pub fn finish(&mut self) -> Vec<u8> {
+         let rest = mem::take(&mut self.pending);
+-        self.rewrite(&rest)
+-    }
+-
+-    fn rewrite(&self, data: &[u8]) -> Vec<u8> {
+-        CREATED
+-            .replace_all(data, |c: &Captures| {
+-                let mut out = Vec::new();
+-                out.push(b'"');
+-                out.extend_from_slice(&c[1]);
+-                out.push(b'"');
+-                out.extend_from_slice(&c[2]);
+-                out.push(b':');
+-                out.extend_from_slice(&c[3]);
+-                out.extend_from_slice(self.as_of.as_bytes());
+-                out
++        if rest.is_empty() {
++            return Vec::new();
++        }
++        let mut out = Vec::new();
++        match self.kind {
++            StreamKind::Sse => self.emit_sse_event(&rest, false, &mut out),
++            StreamKind::Body | StreamKind::Unknown => {
++                out.extend_from_slice(&self.scrub_complete_body(&rest));
++            }
++        }
++        out
++    }
++
++    fn as_of_dt(&self) -> DateTime<Utc> {
++        DateTime::from_timestamp(self.as_of_epoch, 0).unwrap_or(DateTime::UNIX_EPOCH)
++    }
++
++    fn as_of_rfc3339(&self) -> String {
++        self.as_of_dt().to_rfc3339_opts(SecondsFormat::Secs, true)
++    }
++
++    fn detect_kind(&mut self) {
++        let trimmed = trim_leading_ws(&self.pending);
++        if trimmed.is_empty() {
++            return;
++        }
++        if trimmed.starts_with(b"data:")
++            || trimmed.starts_with(b"event:")
++            || trimmed.starts_with(b"id:")
++            || trimmed.starts_with(b":")
++        {
++            self.kind = StreamKind::Sse;
++        } else if trimmed[0] == b'{'
++            || trimmed[0] == b'['
++            || self.pending.len() >= 16
++            || self.pending.contains(&b'\n')
++        {
++            self.kind = StreamKind::Body;
++        }
++    }
++
++    fn drain_sse(&mut self, out: &mut Vec<u8>) {
++        loop {
++            if let Some((end_idx, delim_len)) = find_sse_event_end(&self.pending) {
++                let tail = self.pending.split_off(end_idx + delim_len);
++                let frame = mem::replace(&mut self.pending, tail);
++                self.emit_sse_event(&frame[..end_idx], true, out);
++                continue;
++            }
++            self.drain_over_cap(out);
++            break;
++        }
++    }
++
++    fn drain_over_cap(&mut self, out: &mut Vec<u8>) {
++        if self.pending.len() <= self.max_pending {
++            return;
++        }
++        let keep = FALLBACK_OVERLAP.min(self.pending.len());
++        let split = utf8_safe_split(&self.pending, self.pending.len() - keep);
++        let tail = self.pending.split_off(split);
++        let prefix = mem::replace(&mut self.pending, tail);
++        let scrubbed = self.scrub_fallback_text(&String::from_utf8_lossy(&prefix), false);
++        out.extend_from_slice(scrubbed.as_bytes());
++    }
++
++    fn emit_sse_event(&self, frame: &[u8], trailing_blank_line: bool, out: &mut Vec<u8>) {
++        let text = String::from_utf8_lossy(frame);
++        let mut other_lines: Vec<String> = Vec::new();
++        let mut data_lines: Vec<&str> = Vec::new();
++        for raw_line in text.split('\n') {
++            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
++            if line.is_empty() {
++                continue;
++            }
++            if let Some(rest) = line.strip_prefix("data:") {
++                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
++            } else if let Some(rest) = line.strip_prefix("id:") {
++                other_lines.push(format!("id: {}", self.scrub_str("id", rest.trim(), false)));
++            } else if line.starts_with("event:")
++                || line.starts_with("retry:")
++                || line.starts_with(':')
++                || data_lines.is_empty()
++            {
++                other_lines.push(self.scrub_str("", line, false));
++            } else {
++                // Raw continuation line inside a JSON payload after `data:`.
++                data_lines.push(line);
++            }
++        }
++        for line in other_lines {
++            out.extend_from_slice(line.as_bytes());
++            out.push(b'\n');
++        }
++        if !data_lines.is_empty() {
++            let joined_nl = data_lines.join("\n");
++            let joined_compact = data_lines.concat();
++            if joined_nl.trim() == "[DONE]" {
++                out.extend_from_slice(b"data: [DONE]\n");
++            } else if let Ok(mut val) = serde_json::from_str::<Value>(&joined_nl) {
++                self.scrub_value(&mut val, false);
++                if let Ok(encoded) = serde_json::to_string(&val) {
++                    out.extend_from_slice(b"data: ");
++                    out.extend_from_slice(encoded.as_bytes());
++                    out.push(b'\n');
++                }
++            } else if let Ok(mut val) = serde_json::from_str::<Value>(&joined_compact) {
++                self.scrub_value(&mut val, false);
++                if let Ok(encoded) = serde_json::to_string(&val) {
++                    out.extend_from_slice(b"data: ");
++                    out.extend_from_slice(encoded.as_bytes());
++                    out.push(b'\n');
++                }
++            } else {
++                let scrubbed = self.scrub_fallback_text(&joined_nl, false);
++                for line in scrubbed.split('\n') {
++                    out.extend_from_slice(b"data: ");
++                    out.extend_from_slice(line.as_bytes());
++                    out.push(b'\n');
++                }
++            }
++        }
++        if trailing_blank_line {
++            out.push(b'\n');
++        }
++    }
++
++    fn scrub_complete_body(&self, bytes: &[u8]) -> Vec<u8> {
++        if let Ok(mut val) = serde_json::from_slice::<Value>(bytes) {
++            let is_err = val.get("error").is_some();
++            self.scrub_value(&mut val, is_err);
++            if let Ok(encoded) = serde_json::to_vec(&val) {
++                return encoded;
++            }
++        }
++        self.scrub_fallback_text(&String::from_utf8_lossy(bytes), true)
++            .into_bytes()
++    }
++
++    fn scrub_value(&self, value: &mut Value, in_error: bool) {
++        match value {
++            Value::Object(map) => self.scrub_object(map, in_error),
++            Value::Array(items) => {
++                for item in items {
++                    self.scrub_value(item, in_error);
++                }
++            }
++            Value::String(s) => *s = self.scrub_str("", s, in_error),
++            _ => {}
++        }
++    }
++
++    fn scrub_object(&self, map: &mut Map<String, Value>, in_error: bool) {
++        let keys: Vec<String> = map.keys().cloned().collect();
++        for key in keys {
++            let lower = key.to_ascii_lowercase();
++            let child_err = in_error || lower == "error";
++            let Some(val) = map.get_mut(&key) else {
++                continue;
++            };
++            if lower == "system_fingerprint" && val.is_string() {
++                *val = Value::String("fp_epochal".to_owned());
++                continue;
++            }
++            if matches!(lower.as_str(), "model" | "model_id")
++                && let Some(model_str) = val.as_str()
++            {
++                let masked = self.mask_model(model_str);
++                if masked != model_str {
++                    *val = Value::String(masked);
++                }
++                continue;
++            }
++            if TEMPORAL_KEYS.contains(&lower.as_str()) && self.scrub_temporal(&lower, val) {
++                continue;
++            }
++            match val {
++                Value::Object(nested) => self.scrub_object(nested, child_err),
++                Value::Array(items) => {
++                    for item in items {
++                        self.scrub_value(item, child_err);
++                    }
++                }
++                Value::String(s) => *s = self.scrub_str(&lower, s, child_err),
++                _ => {}
++            }
++        }
++    }
++
++    fn scrub_temporal(&self, lower_key: &str, val: &mut Value) -> bool {
++        match val {
++            Value::Number(num) => {
++                let raw = num.as_f64().unwrap_or(0.0);
++                *val = Value::Number(Number::from(self.pinned_epoch(lower_key, raw)));
++                true
++            }
++            Value::String(s) => {
++                let trimmed = s.trim();
++                if let Ok(raw) = trimmed.parse::<f64>()
++                    && raw.is_finite()
++                {
++                    *s = self.pinned_epoch(lower_key, raw).to_string();
++                    return true;
++                }
++                if let Some(dt) = parse_datetime(trimmed) {
++                    if dt.timestamp() > self.as_of_epoch {
++                        *s = self.as_of_rfc3339();
++                    }
++                    return true;
++                }
++                false
++            }
++            _ => false,
++        }
++    }
++
++    fn pinned_epoch(&self, lower_key: &str, raw: f64) -> i64 {
++        let abs = raw.abs();
++        if abs >= 1_000_000_000_000_000.0 {
++            self.as_of_epoch.saturating_mul(1_000_000)
++        } else if abs >= 1_000_000_000_000.0 || lower_key.ends_with("_ms") {
++            self.as_of_epoch.saturating_mul(1_000)
++        } else {
++            self.as_of_epoch
++        }
++    }
++
++    fn mask_model(&self, model: &str) -> String {
++        if let Some(pinned) = &self.pinned_model {
++            return pinned.clone();
++        }
++        MODEL_SNAPSHOT_RE.replace_all(model, "-pinned").into_owned()
++    }
++
++    fn scrub_str(&self, lower_key: &str, input: &str, in_error: bool) -> String {
++        let mut s = input.to_owned();
++        if UUIDV7_RE.is_match(&s) {
++            s = UUIDV7_RE
++                .replace_all(&s, |c: &Captures| self.pseudo_uuidv7(&c[0]))
++                .into_owned();
++        }
++        if ULID_RE.is_match(&s) {
++            s = ULID_RE
++                .replace_all(&s, |c: &Captures| self.pseudo_ulid(&c[0]))
++                .into_owned();
++        }
++        if PREFIXED_01_RE.is_match(&s) {
++            s = PREFIXED_01_RE
++                .replace_all(&s, |c: &Captures| self.pseudo_prefixed_01(&c[1], &c[0]))
++                .into_owned();
++        }
++        if ISO_DATETIME_RE.is_match(&s) {
++            let as_of_str = self.as_of_rfc3339();
++            s = ISO_DATETIME_RE
++                .replace_all(&s, |c: &Captures| {
++                    if let Some(dt) = parse_iso(&c[0])
++                        && dt.timestamp() > self.as_of_epoch
++                    {
++                        return as_of_str.clone();
++                    }
++                    c[0].to_owned()
++                })
++                .into_owned();
++        }
++        if RFC2822_RE.is_match(&s) {
++            let as_of_2822 = self.as_of_dt().to_rfc2822();
++            s = RFC2822_RE
++                .replace_all(&s, |c: &Captures| {
++                    if let Ok(dt) = DateTime::parse_from_rfc2822(&c[0])
++                        && dt.timestamp() > self.as_of_epoch
++                    {
++                        return as_of_2822.clone();
++                    }
++                    c[0].to_owned()
++                })
++                .into_owned();
++        }
++        let err_field =
++            in_error || matches!(lower_key, "message" | "detail" | "error" | "deprecation");
++        if err_field && ISO_DATE_RE.is_match(&s) {
++            let cutoff = self.as_of_dt().date_naive();
++            let cutoff_s = cutoff.format("%Y-%m-%d").to_string();
++            s = ISO_DATE_RE
++                .replace_all(&s, |c: &Captures| {
++                    if let Ok(d) = NaiveDate::parse_from_str(&c[0], "%Y-%m-%d")
++                        && d > cutoff
++                    {
++                        return cutoff_s.clone();
++                    }
++                    c[0].to_owned()
++                })
++                .into_owned();
++        }
++        if err_field && MODEL_SNAPSHOT_RE.is_match(&s) {
++            s = MODEL_SNAPSHOT_RE.replace_all(&s, "-pinned").into_owned();
++        }
++        s
++    }
++
++    fn scrub_fallback_text(&self, raw: &str, in_error: bool) -> String {
++        let decoded = decode_ascii_unicode_escapes(raw);
++        let out = FALLBACK_NUM_KEY_RE
++            .replace_all(&decoded, |c: &Captures| {
++                let key = &c[1];
++                let raw_num = c[4].parse::<f64>().unwrap_or(0.0);
++                let pinned = self.pinned_epoch(&key.to_ascii_lowercase(), raw_num);
++                format!("\"{key}\"{}:{}{pinned}", &c[2], &c[3])
++            })
++            .into_owned();
++        let out = FALLBACK_FP_RE
++            .replace_all(&out, |c: &Captures| {
++                format!("\"system_fingerprint\"{}:{}\"fp_epochal\"", &c[1], &c[2])
++            })
++            .into_owned();
++        let out = FALLBACK_MODEL_RE
++            .replace_all(&out, |c: &Captures| {
++                let masked = self.mask_model(&c[3]);
++                format!("\"model\"{}:{}\"{masked}\"", &c[1], &c[2])
+             })
+-            .into_owned()
++            .into_owned();
++        self.scrub_str("", &out, in_error)
++    }
++
++    fn pseudo_uuidv7(&self, original: &str) -> String {
++        let mut b = [0u8; 16];
++        b.copy_from_slice(&self.key.digest("uuidv7", &original.to_ascii_lowercase())[..16]);
++        b[6] = (b[6] & 0x0f) | 0x40;
++        b[8] = (b[8] & 0x3f) | 0x80;
++        format!(
++            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
++            b[0],
++            b[1],
++            b[2],
++            b[3],
++            b[4],
++            b[5],
++            b[6],
++            b[7],
++            b[8],
++            b[9],
++            b[10],
++            b[11],
++            b[12],
++            b[13],
++            b[14],
++            b[15]
++        )
++    }
++
++    fn pseudo_ulid(&self, original: &str) -> String {
++        let digest = self.key.digest("ulid", original);
++        let ts = (self.as_of_epoch.max(0) as u64 * 1_000) & ((1u64 << 48) - 1);
++        let mut out = String::with_capacity(26);
++        for shift in (0..10).rev() {
++            out.push(CROCKFORD[((ts >> (shift * 5)) & 0x1f) as usize] as char);
++        }
++        let mut bits: u128 = 0;
++        for &byte in &digest[..10] {
++            bits = (bits << 8) | u128::from(byte);
++        }
++        for shift in (0..16).rev() {
++            out.push(CROCKFORD[((bits >> (shift * 5)) & 0x1f) as usize] as char);
++        }
++        out
++    }
++
++    fn pseudo_prefixed_01(&self, prefix: &str, original: &str) -> String {
++        let digest = self.key.digest("prefixed01", original);
++        let suffix_len = original
++            .len()
++            .saturating_sub(prefix.len() + 3)
++            .clamp(16, 32);
++        let mut out = String::with_capacity(prefix.len() + 3 + suffix_len);
++        let _ = write!(out, "{prefix}_01");
++        for i in 0..suffix_len {
++            out.push(BASE58[(digest[i % digest.len()] as usize) % BASE58.len()] as char);
++        }
++        out
++    }
++}
++
++fn parse_iso(s: &str) -> Option<DateTime<Utc>> {
++    DateTime::parse_from_rfc3339(s)
++        .or_else(|_| DateTime::parse_from_rfc3339(&s.replacen(' ', "T", 1)))
++        .ok()
++        .map(|dt| dt.to_utc())
++}
++
++fn parse_datetime(s: &str) -> Option<DateTime<Utc>> {
++    parse_iso(s).or_else(|| DateTime::parse_from_rfc2822(s).ok().map(|dt| dt.to_utc()))
++}
++
++fn decode_ascii_unicode_escapes(s: &str) -> String {
++    if !s.contains("\\u") {
++        return s.to_owned();
++    }
++    UNICODE_ESCAPE_RE
++        .replace_all(s, |c: &Captures| {
++            let code = u32::from_str_radix(&c[1], 16).unwrap_or(0);
++            if (0x20..=0x7e).contains(&code) && code != 0x22 && code != 0x5c {
++                char::from_u32(code).unwrap().to_string()
++            } else {
++                c[0].to_owned()
++            }
++        })
++        .into_owned()
++}
++
++fn trim_leading_ws(bytes: &[u8]) -> &[u8] {
++    let i = bytes
++        .iter()
++        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
++        .unwrap_or(bytes.len());
++    &bytes[i..]
++}
++
++fn find_sse_event_end(buf: &[u8]) -> Option<(usize, usize)> {
++    let mut i = 0;
++    while i + 1 < buf.len() {
++        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
++            return Some((i, 2));
++        }
++        if i + 3 < buf.len()
++            && buf[i] == b'\r'
++            && buf[i + 1] == b'\n'
++            && buf[i + 2] == b'\r'
++            && buf[i + 3] == b'\n'
++        {
++            return Some((i, 4));
++        }
++        i += 1;
++    }
++    None
++}
++
++fn utf8_safe_split(bytes: &[u8], target: usize) -> usize {
++    let mut idx = target.min(bytes.len());
++    while idx > 0 && (bytes[idx] & 0b1100_0000) == 0b1000_0000 {
++        idx -= 1;
+     }
++    idx
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    const AS_OF: i64 = 1_740_873_599; // 2025-03-01T23:59:59Z
++
+     #[test]
+-    fn only_content_type_survives() {
++    fn only_content_type_survives_and_gzip_is_refused() {
+         let got = headers(
+             [
+                 ("Content-Type", "text/event-stream"),
+@@ -85,11 +659,20 @@ mod tests {
+                 ("anthropic-ratelimit-tokens-reset", "2026-11-07T00:07:00Z"),
+             ]
+             .into_iter(),
+-        );
++        )
++        .unwrap();
+         assert_eq!(
+             got,
+             vec![("Content-Type".to_owned(), "text/event-stream".to_owned())]
+         );
++        let compressed = headers(
++            [
++                ("Content-Type", "application/json"),
++                ("Content-Encoding", "gzip"),
++            ]
++            .into_iter(),
++        );
++        assert_eq!(compressed.unwrap_err(), "gzip");
+     }
+ 
+     fn scrubbed(chunks: &[&[u8]]) -> String {
+@@ -102,26 +685,59 @@ mod tests {
+     #[test]
+     fn epochs_are_pinned_wherever_the_stream_splits() {
+         let body = "data: {\"id\":\"r\",\"created_at\" :\n 1794010015,\"x\":1}\n\ndata: {\"created\":1794010016}\n";
+-        let want = "data: {\"id\":\"r\",\"created_at\" :\n 42,\"x\":1}\n\ndata: {\"created\":42}\n";
+         let bytes = body.as_bytes();
+         for i in 0..bytes.len() {
+             for j in i..bytes.len() {
+-                assert_eq!(
+-                    scrubbed(&[&bytes[..i], &bytes[i..j], &bytes[j..]]),
+-                    want,
+-                    "split at {i},{j}"
+-                );
++                let got = scrubbed(&[&bytes[..i], &bytes[i..j], &bytes[j..]]);
++                assert!(!got.contains("1794010015"), "split at {i},{j}: {got}");
++                assert!(!got.contains("1794010016"), "split at {i},{j}: {got}");
++                assert!(got.contains("42"), "split at {i},{j}: {got}");
+             }
+         }
+     }
+ 
+     #[test]
+     fn unrelated_text_streams_through_and_lookalikes_are_kept() {
+-        let mut body = Scrub::new(42);
+-        assert_eq!(body.push(b"hello, "), b"hello, ");
+-        assert_eq!(
+-            scrubbed(&[br#"{"created_tokens":5,"created":"#, b"\"soon\"}"]),
+-            r#"{"created_tokens":5,"created":"soon"}"#
++        let got = scrubbed(&[br#"{"created_tokens":5,"created":"#, b"\"soon\"}"]);
++        let v: Value = serde_json::from_str(&got).unwrap();
++        assert_eq!(v["created_tokens"], 5);
++        assert_eq!(v["created"], "soon");
++    }
++
++    #[test]
++    fn unicode_escapes_expanded_keys_dates_and_ids_are_scrubbed() {
++        let key = SessionKey::new();
++        let mut s = Scrub::with_session(AS_OF, key, Some("pinned-model".into()));
++        let payload = concat!(
++            r#"{"\u0063reated":1794010015,"expires_at":1794013615.5,"completed_at":1794010015123,"#,
++            r#""model":"claude-sonnet-4-5-20250929","system_fingerprint":"fp_live","#,
++            r#""id":"msg_011Cgpbk3vJbJgHYddFj3tgZ","id2":"msg_011Cgpbk3vJbJgHYddFj3tgZ","#,
++            r#""thread":"01a1e664-d942-7e73-bdb5-937a9a06d4da","ulid":"01KAGQ8B9KABCDEFGHJKMNPQRS","#,
++            r#""error":{"message":"Reset 2026-11-27T15:10:00Z (Fri, 27 Nov 2026 15:10:00 GMT), deprecated 2026-04-01; ok 2025-01-10"}}"#
+         );
++        let mut out = s.push(payload.as_bytes());
++        out.extend(s.finish());
++        let v: Value = serde_json::from_slice(&out).unwrap();
++        assert_eq!(v["created"], AS_OF);
++        assert_eq!(v["expires_at"], AS_OF);
++        assert_eq!(v["completed_at"], AS_OF * 1_000);
++        assert_eq!(v["model"], "pinned-model");
++        assert_eq!(v["system_fingerprint"], "fp_epochal");
++        assert_eq!(v["id"], v["id2"]);
++        assert!(!v["id"].as_str().unwrap().contains("1Cgpbk"));
++        assert_eq!(v["thread"].as_str().unwrap().chars().nth(14), Some('4'));
++        assert!(!v["ulid"].as_str().unwrap().starts_with("01KAGQ8B9K"));
++        let msg = v["error"]["message"].as_str().unwrap();
++        assert!(!msg.contains("2026"), "{msg}");
++        assert!(msg.contains("2025-01-10"), "{msg}");
++    }
++
++    #[test]
++    fn pending_buffer_stays_bounded_on_pathological_streams() {
++        let mut s = Scrub::new(AS_OF).with_max_pending(1024);
++        let _ = s.push(br#"{"created":"#);
++        let emitted = s.push(&vec![b' '; 4096]);
++        assert!(!emitted.is_empty());
++        assert!(s.pending.len() <= 1024);
+     }
+ }
+-- 
+2.50.1 (Apple Git-155)
+

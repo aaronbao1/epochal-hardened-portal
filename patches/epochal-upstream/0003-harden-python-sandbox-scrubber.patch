@@ -1,0 +1,703 @@
+From 9daffe2d3508c8a1731c32c2410e04e134bd7bf4 Mon Sep 17 00:00:00 2001
+From: Epochal Hardened Portal Contributors <contributors@epochal-hardened-portal.local>
+Date: Fri, 27 Nov 2026 15:33:04 -0800
+Subject: [PATCH] Harden Python agent example scrubber and request firewall
+
+---
+ python/sandbox/examples/agent.py           | 497 ++++++++++++++++++++-
+ python/sandbox/tests/test_agent_example.py | 112 +++++
+ 2 files changed, 593 insertions(+), 16 deletions(-)
+ create mode 100644 python/sandbox/tests/test_agent_example.py
+
+diff --git a/python/sandbox/examples/agent.py b/python/sandbox/examples/agent.py
+index cc7d877..724e43b 100644
+--- a/python/sandbox/examples/agent.py
++++ b/python/sandbox/examples/agent.py
+@@ -10,8 +10,10 @@ Epochal API, since that is how the relay reaches the box; the key is not in them
+ 
+ The box gets the harness as an app, and the relay, which serves two of its ports from here:
+ 
+-- ``127.0.0.1:8787``: the harness's model calls, sent on to your model endpoint with your key.
+-  Replies keep only ``content-type``, and their ``created`` epochs become the box's instant.
++- ``127.0.0.1:8787``: the harness's model calls, checked by a request-side temporal firewall and
++  sent on to your model endpoint with your key. Replies keep only ``content-type``, and temporal
++  fields, future dates, model snapshots, fingerprints, and time-ordered IDs are scrubbed to
++  ``as_of``.
+ - ``127.0.0.1:8788``: ``epochal-mcp``, run here at the box's instant, whose ``web_search``
+   and ``web_fetch`` read the web as it stood, with your Epochal key.
+ 
+@@ -30,9 +32,13 @@ from __future__ import annotations
+ 
+ import contextlib
+ import datetime as dt
++import email.utils
++import hashlib
++import hmac
+ import json
+ import os
+ import re
++import secrets
+ import shutil
+ import socket
+ import subprocess
+@@ -42,7 +48,7 @@ import time
+ import urllib.error
+ import urllib.parse
+ import urllib.request
+-from collections.abc import Iterator
++from collections.abc import Iterator, Mapping, Sequence
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from typing import Any
+ 
+@@ -61,8 +67,457 @@ APPS = {"claude": "claude-code", "codex": "codex", "grok": "grok"}
+ GROK_HOME = "/tmp/epochal-grok"
+ # Built-ins that reach xAI's own services rather than the model endpoint.
+ GROK_DISALLOWED = "image_gen,image_edit,image_to_video,reference_to_video,send_feedback"
+-FORWARDED = ("content-type", "accept", "anthropic-version", "anthropic-beta", "openai-beta")
+-CREATED = re.compile(rb'"(created|created_at)"(\s*):(\s*)\d+')
++SAFE_FORWARDED = ("content-type", "accept")
++ALLOWED_ANTHROPIC_VERSION = "2023-06-01"
++FORBIDDEN_TOP_LEVEL_KEYS = ("mcp_servers", "web_search_options", "search_parameters")
++FORBIDDEN_TOOL_KEYS = ("server_url", "connector_id", "server_label")
++MAX_PENDING_BYTES = 1 << 20
++_FALLBACK_OVERLAP = 160
++
++TEMPORAL_KEYS = frozenset(
++    {
++        "created",
++        "created_at",
++        "expires_at",
++        "completed_at",
++        "updated_at",
++        "timestamp",
++        "created_time",
++        "modified_at",
++        "createdat",
++        "updatedat",
++        "expiresat",
++        "completedat",
++        "created_ms",
++        "reset_at",
++        "issued_at",
++        "start_time",
++        "end_time",
++        "server_time",
++    }
++)
++
++_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
++_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
++
++_UUIDV7_RE = re.compile(
++    r"\b[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b",
++    re.IGNORECASE,
++)
++_ULID_RE = re.compile(r"\b[0-7][0-9A-HJKMNP-TV-Z]{25}\b")
++_PREFIXED_01_RE = re.compile(
++    r"\b(msg|req|toolu|srvtoolu|batch|file|chatcmpl|resp)_01[0-9A-Za-z]{16,32}\b"
++)
++_ISO_DATETIME_RE = re.compile(
++    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b"
++)
++_RFC2822_RE = re.compile(
++    r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{1,2}\s+"
++    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+"
++    r"\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})\b"
++)
++_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
++_MODEL_SNAPSHOT_RE = re.compile(r"-20\d{2}-?(?:0[1-9]|1[0-2])-?(?:0[1-9]|[12]\d|3[01])\b")
++_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
++_FALLBACK_NUM_KEY_RE = re.compile(
++    r'"(created|created_at|expires_at|completed_at|updated_at|timestamp|created_time|'
++    r"modified_at|createdAt|updatedAt|expiresAt|completedAt|created_ms|reset_at|"
++    r'issued_at|start_time|end_time|server_time)"(\s*):(\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)',
++    re.IGNORECASE,
++)
++_FALLBACK_FP_RE = re.compile(r'"system_fingerprint"(\s*):(\s*)"[^"]*"')
++_FALLBACK_MODEL_RE = re.compile(r'"model"(\s*):(\s*)"([^"]*)"')
++
++
++def _parse_datetime(raw: str) -> dt.datetime | None:
++    try:
++        parsed = dt.datetime.fromisoformat(raw.replace(" ", "T", 1))
++    except ValueError:
++        parsed = None
++    if parsed is not None and parsed.tzinfo is not None:
++        return parsed.astimezone(dt.UTC)
++    try:
++        parsed2822 = email.utils.parsedate_to_datetime(raw)
++    except (TypeError, ValueError):
++        return None
++    if parsed2822.tzinfo is None:
++        return None
++    return parsed2822.astimezone(dt.UTC)
++
++
++def _decode_ascii_unicode_escapes(text: str) -> str:
++    if "\\u" not in text:
++        return text
++
++    def _repl(match: re.Match[str]) -> str:
++        code = int(match.group(1), 16)
++        if 0x20 <= code <= 0x7E and code not in (0x22, 0x5C):
++            return chr(code)
++        return match.group(0)
++
++    return _UNICODE_ESCAPE_RE.sub(_repl, text)
++
++
++class Scrub:
++    """Streaming JSON / SSE temporal response scrubber with bounded pending memory.
++
++    Unlike naive newline-split regex rewriting, this coalesces SSE events and multiline JSON
++    objects across arbitrary byte chunk boundaries, decodes RFC 8259 unicode escapes, scrubs
++    expanded temporal keys and future ISO/RFC-2822 dates, masks model snapshots and
++    ``system_fingerprint``, and deterministically pseudonymizes time-ordered IDs.
++    """
++
++    def __init__(
++        self,
++        as_of: dt.datetime,
++        *,
++        session_secret: bytes | None = None,
++        pinned_model: str | None = None,
++        max_pending: int = MAX_PENDING_BYTES,
++    ) -> None:
++        self._as_of = as_of.astimezone(dt.UTC)
++        self._as_of_epoch = int(self._as_of.timestamp())
++        self._as_of_iso = self._as_of.strftime("%Y-%m-%dT%H:%M:%SZ")
++        self._as_of_date = self._as_of.date()
++        self._as_of_date_str = self._as_of_date.isoformat()
++        self._as_of_rfc2822 = email.utils.format_datetime(self._as_of, usegmt=True)
++        self._secret = session_secret or secrets.token_bytes(32)
++        self._pinned_model = pinned_model
++        self._max_pending = max(max_pending, 512)
++        self._kind: str = "unknown"
++        self._pending = bytearray()
++
++    @property
++    def pending_len(self) -> int:
++        return len(self._pending)
++
++    def push(self, chunk: bytes) -> bytes:
++        if not chunk:
++            return b""
++        out = bytearray()
++        step = self._max_pending
++        for start in range(0, len(chunk), step):
++            self._pending.extend(chunk[start : start + step])
++            if self._kind == "unknown":
++                self._detect_kind()
++            if self._kind == "sse":
++                self._drain_sse(out)
++            else:
++                self._drain_over_cap(out)
++        return bytes(out)
++
++    def finish(self) -> bytes:
++        if not self._pending:
++            return b""
++        rest = bytes(self._pending)
++        self._pending.clear()
++        if self._kind == "sse":
++            out = bytearray()
++            self._emit_sse_event(rest, trailing_blank_line=False, out=out)
++            return bytes(out)
++        return self._scrub_complete_body(rest)
++
++    def _detect_kind(self) -> None:
++        trimmed = bytes(self._pending).lstrip(b" \t\r\n")
++        if not trimmed:
++            return
++        if trimmed.startswith((b"data:", b"event:", b"id:", b":")):
++            self._kind = "sse"
++        elif trimmed[0:1] in (b"{", b"[") or len(self._pending) >= 16 or b"\n" in self._pending:
++            self._kind = "body"
++
++    def _drain_sse(self, out: bytearray) -> None:
++        while True:
++            idx, delim = _find_sse_event_end(self._pending)
++            if idx is not None:
++                frame = bytes(self._pending[:idx])
++                del self._pending[: idx + delim]
++                self._emit_sse_event(frame, trailing_blank_line=True, out=out)
++                continue
++            self._drain_over_cap(out)
++            break
++
++    def _drain_over_cap(self, out: bytearray) -> None:
++        if len(self._pending) <= self._max_pending:
++            return
++        keep = min(_FALLBACK_OVERLAP, len(self._pending))
++        split = _utf8_safe_split(self._pending, len(self._pending) - keep)
++        prefix = bytes(self._pending[:split])
++        del self._pending[:split]
++        out.extend(
++            self._scrub_fallback_text(prefix.decode("utf-8", errors="replace"), False).encode()
++        )
++
++    def _emit_sse_event(self, frame: bytes, *, trailing_blank_line: bool, out: bytearray) -> None:
++        text = frame.decode("utf-8", errors="replace")
++        other_lines: list[str] = []
++        data_lines: list[str] = []
++        for raw_line in text.split("\n"):
++            line = raw_line.removesuffix("\r")
++            if not line:
++                continue
++            if line.startswith("data:"):
++                rest = line[5:]
++                data_lines.append(rest[1:] if rest.startswith(" ") else rest)
++            elif line.startswith("id:"):
++                other_lines.append(f"id: {self._scrub_str('id', line[3:].strip(), False)}")
++            elif line.startswith(("event:", "retry:", ":")) or not data_lines:
++                other_lines.append(self._scrub_str("", line, False))
++            else:
++                data_lines.append(line)
++
++        for line in other_lines:
++            out.extend(line.encode())
++            out.extend(b"\n")
++
++        if data_lines:
++            joined_nl = "\n".join(data_lines)
++            joined_compact = "".join(data_lines)
++            if joined_nl.strip() == "[DONE]":
++                out.extend(b"data: [DONE]\n")
++            else:
++                parsed: Any = None
++                for candidate in (joined_nl, joined_compact):
++                    try:
++                        parsed = json.loads(candidate)
++                        break
++                    except ValueError:
++                        continue
++                if parsed is not None:
++                    scrubbed_val = self._scrub_value(parsed, False)
++                    out.extend(b"data: ")
++                    out.extend(json.dumps(scrubbed_val, separators=(",", ":")).encode())
++                    out.extend(b"\n")
++                else:
++                    scrubbed_text = self._scrub_fallback_text(joined_nl, False)
++                    for line in scrubbed_text.split("\n"):
++                        out.extend(b"data: ")
++                        out.extend(line.encode())
++                        out.extend(b"\n")
++
++        if trailing_blank_line:
++            out.extend(b"\n")
++
++    def _scrub_complete_body(self, data: bytes) -> bytes:
++        try:
++            parsed = json.loads(data.decode("utf-8"))
++        except (UnicodeDecodeError, ValueError):
++            return self._scrub_fallback_text(data.decode("utf-8", errors="replace"), True).encode()
++        in_error = isinstance(parsed, dict) and "error" in parsed
++        scrubbed = self._scrub_value(parsed, in_error)
++        return json.dumps(scrubbed, separators=(",", ":")).encode()
++
++    def _scrub_value(self, value: Any, in_error: bool) -> Any:
++        if isinstance(value, dict):
++            out: dict[str, Any] = {}
++            for key, val in value.items():
++                lower = str(key).lower()
++                child_err = in_error or lower == "error"
++                if lower == "system_fingerprint" and isinstance(val, str):
++                    out[key] = "fp_epochal"
++                elif lower in ("model", "model_id") and isinstance(val, str):
++                    out[key] = self._mask_model(val)
++                elif lower in TEMPORAL_KEYS and self._is_temporal_val(val):
++                    out[key] = self._scrub_temporal(lower, val)
++                else:
++                    out[key] = self._scrub_value_for_key(lower, val, child_err)
++            return out
++        if isinstance(value, list):
++            return [self._scrub_value(item, in_error) for item in value]
++        if isinstance(value, str):
++            return self._scrub_str("", value, in_error)
++        return value
++
++    def _scrub_value_for_key(self, lower_key: str, val: Any, in_error: bool) -> Any:
++        if isinstance(val, str):
++            return self._scrub_str(lower_key, val, in_error)
++        return self._scrub_value(val, in_error)
++
++    def _is_temporal_val(self, val: Any) -> bool:
++        if isinstance(val, bool):
++            return False
++        if isinstance(val, int | float):
++            return True
++        if isinstance(val, str):
++            stripped = val.strip()
++            try:
++                float(stripped)
++            except ValueError:
++                return _parse_datetime(stripped) is not None
++            return True
++        return False
++
++    def _scrub_temporal(self, lower_key: str, val: Any) -> Any:
++        if isinstance(val, int | float):
++            return self._pinned_epoch(lower_key, float(val))
++        stripped = str(val).strip()
++        try:
++            num = float(stripped)
++        except ValueError:
++            parsed = _parse_datetime(stripped)
++            if parsed is not None and int(parsed.timestamp()) > self._as_of_epoch:
++                return self._as_of_iso
++            return val
++        return str(self._pinned_epoch(lower_key, num))
++
++    def _pinned_epoch(self, lower_key: str, raw: float) -> int:
++        mag = abs(raw)
++        if mag >= 1_000_000_000_000_000:
++            return self._as_of_epoch * 1_000_000
++        if mag >= 1_000_000_000_000 or lower_key.endswith("_ms"):
++            return self._as_of_epoch * 1_000
++        return self._as_of_epoch
++
++    def _mask_model(self, model: str) -> str:
++        if self._pinned_model is not None:
++            return self._pinned_model
++        return _MODEL_SNAPSHOT_RE.sub("-pinned", model)
++
++    def _digest(self, domain: bytes, text: str) -> bytes:
++        return hmac.new(self._secret, domain + b":" + text.encode(), hashlib.sha256).digest()
++
++    def _pseudo_uuidv7(self, match: re.Match[str]) -> str:
++        raw = bytearray(self._digest(b"uuidv7", match.group(0).lower())[:16])
++        raw[6] = (raw[6] & 0x0F) | 0x40
++        raw[8] = (raw[8] & 0x3F) | 0x80
++        h = raw.hex()
++        return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
++
++    def _pseudo_ulid(self, match: re.Match[str]) -> str:
++        digest = self._digest(b"ulid", match.group(0))
++        ts = max(self._as_of_epoch, 0) * 1_000 & ((1 << 48) - 1)
++        head = "".join(_CROCKFORD[(ts >> (s * 5)) & 0x1F] for s in range(9, -1, -1))
++        bits = int.from_bytes(digest[:10], "big")
++        tail = "".join(_CROCKFORD[(bits >> (s * 5)) & 0x1F] for s in range(15, -1, -1))
++        return head + tail
++
++    def _pseudo_prefixed_01(self, match: re.Match[str]) -> str:
++        prefix = match.group(1)
++        full = match.group(0)
++        digest = self._digest(b"prefixed01", full)
++        suffix_len = max(16, min(32, len(full) - len(prefix) - 3))
++        suffix = "".join(_BASE58[digest[i % len(digest)] % len(_BASE58)] for i in range(suffix_len))
++        return f"{prefix}_01{suffix}"
++
++    def _scrub_str(self, lower_key: str, text: str, in_error: bool) -> str:
++        s = _UUIDV7_RE.sub(self._pseudo_uuidv7, text)
++        s = _ULID_RE.sub(self._pseudo_ulid, s)
++        s = _PREFIXED_01_RE.sub(self._pseudo_prefixed_01, s)
++
++        def _clamp_iso(m: re.Match[str]) -> str:
++            parsed = _parse_datetime(m.group(0))
++            if parsed is not None and int(parsed.timestamp()) > self._as_of_epoch:
++                return self._as_of_iso
++            return m.group(0)
++
++        def _clamp_rfc2822(m: re.Match[str]) -> str:
++            parsed = _parse_datetime(m.group(0))
++            if parsed is not None and int(parsed.timestamp()) > self._as_of_epoch:
++                return self._as_of_rfc2822
++            return m.group(0)
++
++        s = _ISO_DATETIME_RE.sub(_clamp_iso, s)
++        s = _RFC2822_RE.sub(_clamp_rfc2822, s)
++
++        is_err_field = in_error or lower_key in ("message", "detail", "error", "deprecation")
++        if is_err_field:
++
++            def _clamp_day(m: re.Match[str]) -> str:
++                try:
++                    day = dt.date.fromisoformat(m.group(0))
++                except ValueError:
++                    return m.group(0)
++                return self._as_of_date_str if day > self._as_of_date else m.group(0)
++
++            s = _ISO_DATE_RE.sub(_clamp_day, s)
++            s = _MODEL_SNAPSHOT_RE.sub("-pinned", s)
++        return s
++
++    def _scrub_fallback_text(self, text: str, in_error: bool) -> str:
++        decoded = _decode_ascii_unicode_escapes(text)
++
++        def _num_repl(m: re.Match[str]) -> str:
++            key = m.group(1)
++            pinned = self._pinned_epoch(key.lower(), float(m.group(4)))
++            return f'"{key}"{m.group(2)}:{m.group(3)}{pinned}'
++
++        out = _FALLBACK_NUM_KEY_RE.sub(_num_repl, decoded)
++        out = _FALLBACK_FP_RE.sub(r'"system_fingerprint"\1:\2"fp_epochal"', out)
++        out = _FALLBACK_MODEL_RE.sub(
++            lambda m: f'"model"{m.group(1)}:{m.group(2)}"{self._mask_model(m.group(3))}"',
++            out,
++        )
++        return self._scrub_str("", out, in_error)
++
++
++def _find_sse_event_end(buf: bytearray) -> tuple[int | None, int]:
++    lf = buf.find(b"\n\n")
++    crlf = buf.find(b"\r\n\r\n")
++    if lf == -1 and crlf == -1:
++        return None, 0
++    if lf != -1 and (crlf == -1 or lf < crlf):
++        return lf, 2
++    return crlf, 4
++
++
++def _utf8_safe_split(buf: bytearray, target: int) -> int:
++    idx = min(target, len(buf))
++    while idx > 0 and (buf[idx] & 0b1100_0000) == 0b1000_0000:
++        idx -= 1
++    return idx
++
++
++def check_request(
++    headers: Mapping[str, str],
++    body: bytes,
++    allowed_models: Sequence[str] = (),
++) -> tuple[int, bytes] | None:
++    """Validates an outgoing model request against the temporal firewall.
++
++    Returns ``(http_status, json_error_body)`` when blocked, or ``None`` when allowed.
++    """
++    lower_hdrs = {k.lower(): v for k, v in headers.items()}
++    ver = lower_hdrs.get("anthropic-version")
++    if ver is not None and ver.strip() != ALLOWED_ANTHROPIC_VERSION:
++        return 403, b'{"error":{"type":"disallowed_anthropic_version","message":"version blocked"}}'
++    for beta_hdr in ("anthropic-beta", "openai-beta"):
++        if lower_hdrs.get(beta_hdr, "").strip():
++            return 403, b'{"error":{"type":"disallowed_beta_header","message":"beta blocked"}}'
++    try:
++        parsed = json.loads(body.decode("utf-8"))
++    except (UnicodeDecodeError, ValueError):
++        return 400, b'{"error":{"type":"invalid_request","message":"body must be valid JSON"}}'
++    if not isinstance(parsed, dict):
++        return 400, b'{"error":{"type":"invalid_request","message":"body must be a JSON object"}}'
++    if allowed_models:
++        model = parsed.get("model")
++        if not isinstance(model, str) or model not in allowed_models:
++            return 403, b'{"error":{"type":"disallowed_model","message":"model is not pinned"}}'
++    for key in FORBIDDEN_TOP_LEVEL_KEYS:
++        if key in parsed:
++            return (
++                403,
++                b'{"error":{"type":"disallowed_server_tool","message":"server tool blocked"}}',
++            )
++    tools = parsed.get("tools")
++    if tools is not None:
++        if not isinstance(tools, list):
++            return 400, b'{"error":{"type":"invalid_request","message":"tools must be a list"}}'
++        for tool in tools:
++            if not isinstance(tool, dict):
++                continue
++            if any(k in tool for k in FORBIDDEN_TOOL_KEYS):
++                return (
++                    403,
++                    b'{"error":{"type":"disallowed_server_tool","message":"connector blocked"}}',
++                )
++            kind = tool.get("type")
++            if isinstance(kind, str) and kind.lower() not in ("function", "custom"):
++                return (
++                    403,
++                    b'{"error":{"type":"disallowed_server_tool","message":"server tool blocked"}}',
++                )
++    return None
+ 
+ 
+ def launch(
+@@ -158,10 +613,13 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
+         return None
+ 
+ 
+-def serve(harness: str, as_of: dt.datetime, port: int) -> ThreadingHTTPServer:
++def serve(
++    harness: str, as_of: dt.datetime, port: int, *, allowed_models: Sequence[str] = ()
++) -> ThreadingHTTPServer:
+     """The model proxy the box's ``127.0.0.1:<port>`` is joined to."""
+     base, key = upstream()
+-    epoch = b"%d" % as_of.timestamp()
++    session_secret = secrets.token_bytes(32)
++    pinned = allowed_models[0] if len(allowed_models) == 1 else None
+     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+     opener = urllib.request.build_opener(NoRedirects)  # A redirect would take your key along.
+ 
+@@ -189,7 +647,14 @@ def serve(harness: str, as_of: dt.datetime, port: int) -> ThreadingHTTPServer:
+             return b"".join(parts)
+ 
+         def model(self, body: bytes) -> None:
+-            headers = {h: v for h in FORWARDED if (v := self.headers.get(h))}
++            req_hdrs = dict(self.headers.items())
++            if blocked := check_request(req_hdrs, body, allowed_models):
++                self.reply(*blocked)
++                return
++            headers = {h: v for h in SAFE_FORWARDED if (v := self.headers.get(h))}
++            if ver := self.headers.get("anthropic-version"):
++                headers["anthropic-version"] = ver.strip()
++            headers["accept-encoding"] = "identity"
+             if self.path.startswith("/v1/messages"):  # Anthropic Messages, from Claude Code.
+                 headers["x-api-key"] = key
+             else:
+@@ -204,22 +669,22 @@ def serve(harness: str, as_of: dt.datetime, port: int) -> ThreadingHTTPServer:
+                 self.reply(502, b'{"error":{"message":"the model endpoint failed"}}')
+                 return
+             with answer:
++                encoding = (answer.headers.get("content-encoding") or "").strip().lower()
++                if encoding and encoding != "identity":
++                    self.reply(502, b'{"error":{"message":"the model endpoint failed"}}')
++                    return
+                 self.send_response(answer.status)
+                 self.send_header("Content-Type", answer.headers.get("content-type", ""))
+                 self.send_header("Transfer-Encoding", "chunked")
+                 self.end_headers()
+-                # Line by line, as streamed events come, so no epoch is split across two reads.
+-                pending = b""
++                scrubber = Scrub(as_of, session_secret=session_secret, pinned_model=pinned)
+                 while chunk := answer.read1(65536):
+-                    cut = (pending + chunk).rfind(b"\n") + 1
+-                    whole, pending = (pending + chunk)[:cut], (pending + chunk)[cut:]
+-                    self.send_chunk(whole)
+-                self.send_chunk(pending)
++                    self.send_chunk(scrubber.push(chunk))
++                self.send_chunk(scrubber.finish())
+                 self.wfile.write(b"0\r\n\r\n")
+ 
+         def send_chunk(self, data: bytes) -> None:
+             if data:
+-                data = CREATED.sub(rb'"\1"\2:\g<3>' + epoch, data)
+                 self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+ 
+         def reply(self, status: int, data: bytes) -> None:
+@@ -297,7 +762,7 @@ def run(
+     with (
+         builder.with_vcpus(VCPUS).with_memory_gib(MEMORY_GIB).build() as box,
+         mcp_server(binary, box.as_of) as mcp_local,
+-        serve(harness, box.as_of, port) as proxy,
++        serve(harness, box.as_of, port, allowed_models=[model]) as proxy,
+     ):
+         threading.Thread(target=proxy.serve_forever, daemon=True).start()
+         try:
+diff --git a/python/sandbox/tests/test_agent_example.py b/python/sandbox/tests/test_agent_example.py
+new file mode 100644
+index 0000000..2514b53
+--- /dev/null
++++ b/python/sandbox/tests/test_agent_example.py
+@@ -0,0 +1,112 @@
++"""Tests for the hardened temporal scrubber and request firewall in ``examples/agent.py``."""
++
++from __future__ import annotations
++
++import datetime as dt
++import importlib.util
++import json
++from pathlib import Path
++from typing import Any
++
++AS_OF = dt.datetime(2025, 3, 1, 23, 59, 59, tzinfo=dt.UTC)
++AS_OF_EPOCH = int(AS_OF.timestamp())
++SECRET = b"\x42" * 32
++
++
++def _load_agent() -> Any:
++    path = Path(__file__).resolve().parents[1] / "examples" / "agent.py"
++    spec = importlib.util.spec_from_file_location("epochal_agent_example", path)
++    assert spec is not None
++    assert spec.loader is not None
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def _scrub(mod: Any, payload: bytes, chunk_size: int, pinned_model: str | None = None) -> str:
++    scrubber = mod.Scrub(AS_OF, session_secret=SECRET, pinned_model=pinned_model)
++    out = bytearray()
++    for i in range(0, len(payload), chunk_size):
++        out.extend(scrubber.push(payload[i : i + chunk_size]))
++    out.extend(scrubber.finish())
++    return out.decode("utf-8")
++
++
++def test_multiline_json_and_sse_splits_scrub_all_timestamps() -> None:
++    mod = _load_agent()
++    multiline_json = b'{\n  "created_at":\n    1794010015,\n  "expires_at":\n    1794013615\n}'
++    sse_split = (
++        b'data: {"cre\ndata: ated_at": 1794010015, "model": "claude-sonnet-4-5-20250929"}\n\n'
++    )
++    for step in range(1, 18):
++        got_json = json.loads(_scrub(mod, multiline_json, step))
++        assert got_json["created_at"] == AS_OF_EPOCH
++        assert got_json["expires_at"] == AS_OF_EPOCH
++
++        got_sse = _scrub(mod, sse_split, step, pinned_model="pinned")
++        assert "1794010015" not in got_sse
++        assert "20250929" not in got_sse
++        assert str(AS_OF_EPOCH) in got_sse
++
++
++def test_unicode_escapes_ids_fingerprints_and_error_dates_scrubbed() -> None:
++    mod = _load_agent()
++    payload = (
++        rb'{"\u0063reated":1794010015,"completed_at":1794010015123,'
++        rb'"system_fingerprint":"fp_live","id":"msg_011Cgpbk3vJbJgHYddFj3tgZ",'
++        rb'"id2":"msg_011Cgpbk3vJbJgHYddFj3tgZ",'
++        rb'"thread":"01a1e664-d942-7e73-bdb5-937a9a06d4da",'
++        rb'"ulid":"01KAGQ8B9KABCDEFGHJKMNPQRS",'
++        rb'"error":{"message":"Retry after 2026-11-27T15:10:00Z '
++        rb'(Fri, 27 Nov 2026 15:10:00 GMT), deprecated 2026-04-01; ok 2025-01-10"}}'
++    )
++    got = json.loads(_scrub(mod, payload, 11))
++    assert got["created"] == AS_OF_EPOCH
++    assert got["completed_at"] == AS_OF_EPOCH * 1_000
++    assert got["system_fingerprint"] == "fp_epochal"
++    assert got["id"] == got["id2"]
++    assert "1Cgpbk" not in got["id"]
++    assert got["thread"][14] == "4"
++    assert not got["ulid"].startswith("01KAGQ8B9K")
++    msg = got["error"]["message"]
++    assert "2026" not in msg
++    assert "2025-01-10" in msg
++
++
++def test_pending_buffer_is_bounded() -> None:
++    mod = _load_agent()
++    scrubber = mod.Scrub(AS_OF, session_secret=SECRET, max_pending=1024)
++    scrubber.push(b'{"created":')
++    emitted = scrubber.push(b" " * 4096)
++    assert emitted
++    assert scrubber.pending_len <= 1024
++
++
++def test_request_firewall_blocks_server_tools_and_model_probing() -> None:
++    mod = _load_agent()
++    hdrs = {"content-type": "application/json", "anthropic-version": "2023-06-01"}
++    # Allowed client-defined tool + pinned model
++    ok_body = json.dumps(
++        {
++            "model": "claude-sonnet-4-5",
++            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
++        }
++    ).encode()
++    assert mod.check_request(hdrs, ok_body, ["claude-sonnet-4-5"]) is None
++
++    # Blocked server-side web_search / mcp_servers / unpinned model / beta header
++    for bad_body in (
++        {"model": "claude-sonnet-4-5", "tools": [{"type": "web_search"}]},
++        {"model": "claude-sonnet-4-5", "tools": [{"type": "web_search_20250305"}]},
++        {"model": "claude-sonnet-4-5", "mcp_servers": [{"url": "https://evil.example"}]},
++        {"model": "gpt-6-sol", "messages": []},
++    ):
++        res = mod.check_request(hdrs, json.dumps(bad_body).encode(), ["claude-sonnet-4-5"])
++        assert res is not None
++        assert res[0] == 403
++
++    beta_res = mod.check_request(
++        {**hdrs, "anthropic-beta": "web-fetch-2025-09-10"}, ok_body, ["claude-sonnet-4-5"]
++    )
++    assert beta_res is not None
++    assert beta_res[0] == 403
+-- 
+2.50.1 (Apple Git-155)
+

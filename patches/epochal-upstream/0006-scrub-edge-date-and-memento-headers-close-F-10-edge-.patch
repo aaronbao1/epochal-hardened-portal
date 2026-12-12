@@ -1,0 +1,97 @@
+From 2d43d8f5a493265b965f9d8ed89e4e3bfffd7ea3 Mon Sep 17 00:00:00 2001
+From: Epochal Hardened Portal Contributors <contributors@epochal-hardened-portal.local>
+Date: Thu, 10 Dec 2026 23:42:24 -0800
+Subject: [PATCH 6/7] scrub-edge-date-and-memento-headers: close F-10 edge
+ headers and signed URL cache exposure
+
+---
+ api/src/live/web.rs |  3 +++
+ mcp/src/lib.rs      | 43 +++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/api/src/live/web.rs b/api/src/live/web.rs
+index 80684fe..0b5ed6d 100644
+--- a/api/src/live/web.rs
++++ b/api/src/live/web.rs
+@@ -31,6 +31,9 @@ impl Live {
+         let mut http = with_json(self.request(Method::POST, FETCH), request)?;
+         if let Some(max_age) = request.max_age {
+             http = http.header(CACHE_CONTROL, cache_control(max_age)?);
++        } else if request.url.contains('?') {
++            // Avoid populating the 7-day cross-tenant shared cache for signed/tokenized URLs (F-10).
++            http = http.header(CACHE_CONTROL, "no-store");
+         }
+         self.client.json(http).await
+     }
+diff --git a/mcp/src/lib.rs b/mcp/src/lib.rs
+index 283ad07..a9d9bb7 100644
+--- a/mcp/src/lib.rs
++++ b/mcp/src/lib.rs
+@@ -286,6 +286,7 @@ impl Tools {
+     /// `Router::nest_service("/mcp", tools.http_router())`. It answers only the hosts
+     /// [`with_allowed_hosts`](ToolsBuilder::with_allowed_hosts) allows.
+     pub fn http_router(self) -> Router {
++        let pinned_as_of = self.as_of();
+         let config = StreamableHttpServerConfig::default()
+             .with_legacy_session_mode(false)
+             .with_allowed_hosts(self.allowed_hosts.clone());
+@@ -294,7 +295,40 @@ impl Tools {
+             Arc::new(NeverSessionManager::default()),
+             config,
+         );
+-        Router::new().fallback_service(service)
++        let router = Router::new().fallback_service(service);
++        if let Some(as_of) = pinned_as_of {
++            let pinned_date = as_of.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
++            router.layer(axum::middleware::map_response(
++                move |mut resp: axum::response::Response| {
++                    let date_val = pinned_date.clone();
++                    async move {
++                        let headers = resp.headers_mut();
++                        // Strip edge/proxy wall-clock & archive tells (F-10)
++                        for leak_hdr in [
++                            "date",
++                            "age",
++                            "cf-ray",
++                            "cf-cache-status",
++                            "memento-datetime",
++                            "x-fetch-status-code",
++                            "x-fetch-status-message",
++                            "x-request-id",
++                            "x-ratelimit-reset",
++                            "server",
++                            "via",
++                        ] {
++                            headers.remove(leak_hdr);
++                        }
++                        if let Ok(hv) = axum::http::HeaderValue::from_str(&date_val) {
++                            headers.insert(axum::http::header::DATE, hv);
++                        }
++                        resp
++                    }
++                },
++            ))
++        } else {
++            router
++        }
+     }
+ }
+ 
+@@ -341,8 +375,13 @@ impl Tools {
+ #[tool_handler(router = self.tool_router)]
+ impl ServerHandler for Tools {
+     fn get_info(&self) -> ServerConfig {
++        let (name, version) = if self.as_of().is_some() {
++            ("web-tools", "1.0.0")
++        } else {
++            (SERVER_NAME, env!("CARGO_PKG_VERSION"))
++        };
+         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+-            .with_server_info(Implementation::new(SERVER_NAME, env!("CARGO_PKG_VERSION")))
++            .with_server_info(Implementation::new(name, version))
+     }
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+
